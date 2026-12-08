@@ -1,0 +1,21 @@
+name: Предложить улучшение
+description: Идея новой функции или улучшения интерфейса
+title: "[Предложение]: "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу хотелось бы решить?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Как должна работать предлагаемая функция?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Дополнительные сведения
+      description: При необходимости добавьте пример без личных данных.

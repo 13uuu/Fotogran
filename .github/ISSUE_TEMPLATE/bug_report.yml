@@ -1,0 +1,41 @@
+name: Сообщить об ошибке
+description: Проблема при установке, конвертации или обновлении Fotogran
+title: "[Ошибка]: "
+body:
+  - type: markdown
+    attributes:
+      value: "Не публикуйте личные фотографии, пароли и другие конфиденциальные данные."
+  - type: input
+    id: version
+    attributes:
+      label: Версия Fotogran
+      placeholder: "Например, 2.0.3"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Версия Windows
+      placeholder: "Например, Windows 11 x64"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как воспроизвести ошибку
+      description: Укажите последовательность действий и используемый формат изображения, если это важно.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Что произошло
+      description: Приведите текст ошибки или приложите обезличенный скриншот.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Ожидаемый результат
+    validations:
+      required: true
