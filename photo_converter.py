@@ -6,6 +6,7 @@ import errno
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -16,7 +17,7 @@ from functools import partial
 from itertools import count
 from pathlib import Path
 from queue import SimpleQueue
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
 
 from PIL import Image, ImageCms, ImageDraw, ImageMath, ImageOps, ImageTk, features
@@ -38,8 +39,8 @@ APP_NAME = "Фотогрань"
 APP_ID = "Fotogran.PhotoConverter"
 APP_HEADING = "Конвертация фото"
 APP_AUTHOR = "13uuu"
-APP_SUPPORT = "ChatGPT (GPT-6)"
-APP_VERSION = "2.0.3"
+APP_SUPPORT = "OpenAI Codex"
+APP_VERSION = "2.0.4"
 ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 FORMATS = {
     "HEIC": ("HEIF", (".heic", ".heif"), {"quality": 90}),
@@ -81,17 +82,29 @@ LIGHT = {
 }
 
 
+def open_folder(directory: Path) -> None:
+    """Открывает существующий каталог в системном файловом менеджере."""
+    directory = directory.absolute()
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Папка недоступна или перемещена.\n{directory}")
+    if sys.platform == "win32":
+        os.startfile(str(directory))
+    else:
+        command = "open" if sys.platform == "darwin" else "xdg-open"
+        subprocess.Popen([command, str(directory)])
+
+
 def windows_photo_folder(owner: tk.Tk, initial: Path) -> Path | None:
     import ctypes
     from ctypes import wintypes
 
     library = Path(__file__).with_name("FotogranFolders.dll")
     if not library.is_file():
-        picture = filedialog.askopenfilename(
-            parent=owner, initialdir=str(initial), title="Выберите фото в нужной папке",
-            filetypes=[("Фотографии", PHOTO_PATTERNS)],
+        folder = filedialog.askdirectory(
+            parent=owner, initialdir=str(initial), title="Выберите папку с фотографиями",
+            mustexist=True,
         )
-        return Path(picture).parent if picture else None
+        return Path(folder) if folder else None
 
     choose = ctypes.WinDLL(str(library)).ChoosePhotoFolder
     choose.argtypes = (
@@ -140,6 +153,8 @@ def scan_folder(
             key=str.casefold,
         )
         for name in sorted(names, key=str.casefold):
+            if stop.is_set():
+                break
             path = directory / name
             if path.suffix.lower() in EXTENSION_FORMAT:
                 try:
@@ -189,7 +204,9 @@ def prepare_pixels(image: Image.Image, keep_alpha: bool) -> tuple[Image.Image, b
             pixels = image.convert("RGBA" if image.has_transparency_data else "RGB")
             icc = None
     else:
-        pixels = image.convert("RGBA" if image.has_transparency_data else "RGB")
+        # Большие RGB/RGBA-снимки уже готовы для кодировщика.
+        mode = "RGBA" if image.has_transparency_data else "RGB"
+        pixels = image if image.mode == mode else image.convert(mode)
         if image.mode not in {"RGB", "RGBA", "RGBa", "P", "PA", "YCbCr"}:
             icc = None
 
@@ -238,19 +255,26 @@ def conversion_destination(source: Path, relative: Path, output: Path, extension
 
 
 def existing_outputs(
-    files: tuple[Path, ...], base: Path, output: Path, extensions: tuple[str, ...]
+    files: tuple[Path, ...], base: Path, output: Path, extensions: tuple[str, ...],
+    stop: Event | None = None,
 ) -> list[Path]:
     targets: dict[Path, set[str]] = {}
     for source in files:
+        if stop is not None and stop.is_set():
+            return []
         path = conversion_destination(source, source.relative_to(base), output, extensions[0])
         names = targets.setdefault(path.parent, set())
         names.update(path.with_suffix(extension).name.casefold() for extension in extensions)
 
     matches = []
     for directory, names in targets.items():
+        if stop is not None and stop.is_set():
+            return []
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
+                    if stop is not None and stop.is_set():
+                        return []
                     if entry.name.casefold() in names and entry.is_file():
                         matches.append(directory / entry.name)
         except OSError:
@@ -657,18 +681,40 @@ class Batch:
     format: str
     scan_errors: tuple[str, ...]
     started: float = field(default_factory=time.monotonic)
-    queue: dict[Future, Path] = field(default_factory=dict)
+    workers: list[Future] = field(default_factory=list)
+    stop: Event = field(default_factory=Event)
+    lock: Lock = field(default_factory=Lock)
     errors: list[str] = field(default_factory=list)
     next_index: int = 0
     converted: int = 0
     skipped: int = 0
-    stopped: bool = False
+
+    def run_worker(self) -> None:
+        """Берёт следующий файл сразу после записи, независимо от таймера Tk."""
+        while True:
+            with self.lock:
+                if self.stop.is_set() or self.next_index >= len(self.files):
+                    return
+                path = self.files[self.next_index]
+                self.next_index += 1
+            try:
+                result = convert_image(path, path.relative_to(self.base), self.output, self.format)
+            except Exception as error:
+                with self.lock:
+                    self.errors.append(f"{path}\n{error}")
+            else:
+                with self.lock:
+                    if result is None:
+                        self.skipped += 1
+                    else:
+                        self.converted += 1
 
     def report(self, *, running: bool) -> BatchReport:
-        return BatchReport(
-            len(self.files), self.converted, self.skipped, self.errors, self.scan_errors,
-            time.monotonic() - self.started, self.format, self.output, running, self.stopped,
-        )
+        with self.lock:
+            return BatchReport(
+                len(self.files), self.converted, self.skipped, self.errors.copy(), self.scan_errors,
+                time.monotonic() - self.started, self.format, self.output, running, self.stop.is_set(),
+            )
 
 
 class ProcessingDetails:
@@ -779,6 +825,7 @@ class ConverterApp:
         self.source: Path | None = None
         self.source_is_folder = False
         self.explicit_output: Path | None = None
+        self.result_folder: Path | None = None
         self.all_files: list[Path] = []
         self.files: list[Path] = []
         self.scan_errors: list[str] = []
@@ -798,6 +845,7 @@ class ConverterApp:
         self.draw_id: str | None = None
         self.preview_text = ""
         self.batch: Batch | None = None
+        self.check_job: Future | None = None
         self.pool: ThreadPoolExecutor | None = None
         self.closing = False
 
@@ -909,10 +957,14 @@ class ConverterApp:
             controls, textvariable=self.output_text, style="Note.TLabel",
             width=1, wraplength=250, justify="left",
         ).grid(row=9, column=0, sticky="ew", pady=(7, 0))
-        controls.rowconfigure(10, weight=1, minsize=12)
+        self.open_button = ttk.Button(
+            controls, text="Открыть папку", command=self.open_results, state="disabled"
+        )
+        self.open_button.grid(row=10, column=0, sticky="ew", pady=(8, 0))
+        controls.rowconfigure(11, weight=1, minsize=12)
 
         run_actions = ttk.Frame(controls, style="Card.TFrame")
-        run_actions.grid(row=11, column=0, sticky="ew")
+        run_actions.grid(row=12, column=0, sticky="ew")
         run_actions.columnconfigure(0, weight=1)
         self.start_button = ttk.Button(
             run_actions, text="Конвертировать", command=self.start, style="Primary.TButton"
@@ -1116,7 +1168,14 @@ class ConverterApp:
     def pick_output(self) -> None:
         output = self.output_folder()
         initial = output if output is not None and output.is_dir() else self.source_directory()
-        selected = FolderPicker(self, "Папка сохранения", initial, allow_create=True).show()
+        if sys.platform == "win32":
+            folder = filedialog.askdirectory(
+                parent=self.root, title="Папка сохранения", initialdir=str(initial),
+                mustexist=True,
+            )
+            selected = Path(folder) if folder else None
+        else:
+            selected = FolderPicker(self, "Папка сохранения", initial, allow_create=True).show()
         if selected:
             self.explicit_output = selected
             self.update_output()
@@ -1133,7 +1192,17 @@ class ConverterApp:
         base = self.source if self.source_is_folder else self.source.parent
         return base / DEFAULT_FOLDER
 
+    def open_results(self) -> None:
+        if self.result_folder is None:
+            return
+        try:
+            open_folder(self.result_folder)
+        except OSError as error:
+            messagebox.showerror("Не удалось открыть папку", str(error), parent=self.root)
+
     def update_output(self) -> None:
+        self.result_folder = None
+        self.open_button.configure(state="disabled")
         output = self.output_folder()
         self.output_text.set(short_path(output) if output else "Папка «Конвертация» рядом с исходниками")
         self.scan_errors.clear()
@@ -1145,6 +1214,7 @@ class ConverterApp:
         self.apply_filter()
 
     def apply_filter(self, _event: tk.Event | None = None) -> None:
+        self.last_report = None
         fmt = self.from_format.get()
         self.files = [
             path for path in self.all_files
@@ -1221,11 +1291,12 @@ class ConverterApp:
         for box in (self.from_box, self.to_box):
             box.configure(state="disabled" if busy else "readonly")
         self.start_button.configure(state="normal" if self.files and not busy else "disabled")
-        can_cancel = self.batch is not None and not self.batch.stopped
+        can_cancel = self.batch is not None and not self.batch.stop.is_set()
         self.cancel_button.configure(state="normal" if can_cancel else "disabled")
         self.prev_button.configure(state="normal" if self.index > 0 else "disabled")
         self.next_button.configure(state="normal" if self.index + 1 < len(self.files) else "disabled")
-        has_details = self.batch is not None or self.last_report is not None or bool(self.scan_errors)
+        has_details = (self.batch is not None and self.check_job is None
+                       or self.last_report is not None or bool(self.scan_errors))
         self.details_button.configure(state="normal" if has_details else "disabled")
 
     def start(self) -> None:
@@ -1237,74 +1308,83 @@ class ConverterApp:
         base = self.source if self.source_is_folder else self.source.parent
         files = tuple(self.files)
         target = self.to_format.get()
-        extensions = FORMATS[target][1]
-        duplicates = existing_outputs(files, base, output, extensions)
+        self.batch = Batch(files, base, output, target, tuple(self.scan_errors))
+        self.check_job = self.aux.submit(
+            existing_outputs, files, base, output, FORMATS[target][1], self.batch.stop
+        )
+        self.last_report = None
+        self.progress.configure(value=0, maximum=len(files))
+        self.status_label.configure(style="Card.TLabel")
+        self.status.set("Проверка совпадений имён…")
+        self.summary.set("")
+        self.refresh_details(None)
+        self.update_controls()
+
+    def finish_check(self) -> None:
+        batch, job = self.batch, self.check_job
+        assert batch is not None and job is not None
+        self.check_job = None
+        try:
+            duplicates = job.result()
+        except Exception as error:
+            self.batch = None
+            self.status.set(f"Ошибка проверки имён · {error}")
+            self.status_label.configure(style="Warning.TLabel")
+            self.update_controls()
+            return
+        if batch.stop.is_set():
+            self.batch = None
+            self.status.set("Проверка отменена")
+            self.update_controls()
+            return
         if duplicates:
-            examples = [str(path.relative_to(output)) for path in duplicates[:3]]
+            examples = [str(path.relative_to(batch.output)) for path in duplicates[:3]]
             if len(duplicates) > len(examples):
                 examples.append(f"… и ещё {len(duplicates) - len(examples)}")
             if not messagebox.askokcancel(
                 "Дублирование фотографий",
-                f"В папке сохранения уже есть файлы с теми же именами и форматом {target}.\n\n"
+                f"В папке сохранения уже есть файлы с теми же именами и форматом {batch.format}.\n\n"
                 + "\n".join(examples)
                 + "\n\nПродолжить конвертацию? При совпадении полного имени новая копия получит номер.",
                 icon=messagebox.WARNING, default=messagebox.CANCEL, parent=self.root,
             ):
+                self.batch = None
+                self.status.set("Конвертация отменена")
+                self.update_controls()
                 return
 
-        self.batch = Batch(files, base, output, target, tuple(self.scan_errors))
-        self.pool = ThreadPoolExecutor(WORKERS, thread_name_prefix="photo-convert")
-        self.progress.configure(value=0, maximum=len(files))
-        self.status_label.configure(style="Card.TLabel")
-        self.status.set(f"Конвертация · 0 из {len(files)}")
-        self.summary.set("")
+        batch.started = time.monotonic()
+        count_workers = min(WORKERS, len(batch.files))
+        self.pool = ThreadPoolExecutor(count_workers, thread_name_prefix="photo-convert")
+        batch.workers = [self.pool.submit(batch.run_worker) for _ in range(count_workers)]
         self.update_controls()
-        self.advance_batch()
 
     def cancel(self) -> None:
         if self.batch is not None:
-            self.batch.stopped = True
-            for future in self.batch.queue:
-                future.cancel()
-            self.status.set("Завершаются текущие файлы…")
+            self.batch.stop.set()
+            self.status.set("Отмена проверки…" if self.check_job else "Завершаются текущие файлы…")
             self.update_controls()
 
     def advance_batch(self) -> None:
+        if self.check_job is not None and self.check_job.done():
+            self.finish_check()
         batch = self.batch
         pool = self.pool
         if batch is None or pool is None:
             return
-        finished = [future for future in batch.queue if future.done()]
-        for future in finished:
-            path = batch.queue.pop(future)
-            if future.cancelled():
-                continue
-            try:
-                result = future.result()
-            except Exception as error:
-                batch.errors.append(f"{path}\n{error}")
-            else:
-                if result is None:
-                    batch.skipped += 1
-                else:
-                    batch.converted += 1
-
         total = len(batch.files)
-        while not batch.stopped and len(batch.queue) < WORKERS and batch.next_index < total:
-            path = batch.files[batch.next_index]
-            future = pool.submit(convert_image, path, path.relative_to(batch.base), batch.output, batch.format)
-            batch.queue[future] = path
-            batch.next_index += 1
-
-        report = batch.report(running=bool(batch.queue))
+        report = batch.report(running=any(not worker.done() for worker in batch.workers))
+        if report.converted and self.result_folder != report.output:
+            self.result_folder = report.output
+            self.open_button.configure(state="normal")
         failed = len(report.errors)
         processed = report.processed
-        progress_counts = f"Сохранено {batch.converted}   ·   Пропущено {batch.skipped}   ·   Ошибок {failed}"
+        progress_counts = f"Сохранено {report.converted}   ·   Пропущено {report.skipped}   ·   Ошибок {failed}"
         self.progress.configure(value=processed)
         self.summary.set(progress_counts)
         self.refresh_details(report)
-        if batch.queue:
-            if not batch.stopped:
+        if report.running:
+            if not report.stopped:
                 self.status.set(f"Конвертация · {processed} из {total} · {report.speed:.1f} файла/с")
             return
 
@@ -1312,11 +1392,11 @@ class ConverterApp:
         self.batch = None
         self.pool = None
         self.last_report = report
-        if batch.stopped and processed < total:
+        if report.stopped and processed < total:
             self.status.set(f"Остановлено · осталось {total - processed} из {total}")
         else:
             self.status.set(f"Завершено · обработано {processed} из {total}")
-        color = "Warning" if batch.stopped or failed or self.scan_errors else "Success"
+        color = "Warning" if report.stopped or failed or self.scan_errors else "Success"
         self.status_label.configure(style=f"{color}.TLabel")
         self.update_controls()
 
@@ -1411,7 +1491,9 @@ class ConverterApp:
     def show_details(self) -> None:
         if self.details is None or not self.details.dialog.winfo_exists():
             self.details = ProcessingDetails(self)
-        report = self.batch.report(running=True) if self.batch is not None else self.last_report
+        report = self.last_report
+        if self.batch is not None and self.check_job is None:
+            report = self.batch.report(running=True)
         self.refresh_details(report)
         self.details.dialog.deiconify()
         self.details.dialog.lift()
