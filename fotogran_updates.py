@@ -253,7 +253,7 @@ def start_background_install(setup: Path, application: Path) -> None:
 
 class UpdatesDialog:
     def __init__(
-        self, app, directory: Path, version: str, *, dialog: tk.Toplevel | None = None,
+        self, app, directory: Path, version: str, *, dialog: tk.Frame | None = None,
     ) -> None:
         self.app = app
         self.directory = directory
@@ -265,10 +265,7 @@ class UpdatesDialog:
         self.timer = None
         self.stop = Event()
         self.download: tuple[SimpleQueue[int], int] | None = None
-        self.dialog = dialog if dialog is not None else app.create_dialog("Обновления Фотограни")
-        self.dialog.resizable(False, False)
-        self.dialog.protocol("WM_DELETE_WINDOW", self.close)
-        self.dialog.bind("<Escape>", lambda _event: self.close())
+        self.dialog = dialog if dialog is not None else app.updates_sheet()
         self.dialog.bind("<Destroy>", self.on_destroy, add="+")
 
         panel = ttk.Frame(self.dialog, padding=(22, 10 if dialog is not None else 18, 22, 18), style="Card.TFrame")
@@ -298,9 +295,7 @@ class UpdatesDialog:
         close_button.grid(
             row=4, column=1, sticky="e", padx=(4, 0)
         )
-        self.dialog.deiconify()
-        self.dialog.grab_set()
-        close_button.focus_set()
+        self.dialog.present(close_button)
 
     def set_selection(self, version: str, selection: Release | Path) -> None:
         offered = version_parts(version)
@@ -325,7 +320,7 @@ class UpdatesDialog:
 
     def choose_file(self) -> None:
         name = filedialog.askopenfilename(
-            parent=self.dialog, title="Выберите установщик нового выпуска",
+            parent=self.app.root, title="Выберите установщик нового выпуска",
             filetypes=(("Установщик Windows", "*.exe"),),
         )
         if name:
@@ -350,7 +345,6 @@ class UpdatesDialog:
             progress = SimpleQueue()
             self.download = progress, selection.size
             self.progress.configure(maximum=selection.size, value=0)
-            self.progress.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 10))
             stop = self.stop
             self.run(
                 "Скачивание обновления · 0%",
@@ -379,10 +373,17 @@ class UpdatesDialog:
         self.status.set(status)
         for widget in (self.check_button, self.file_button, self.install_button):
             widget.configure(state="disabled")
+        self.progress.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        if self.download is None:
+            self.progress.configure(mode="indeterminate", maximum=100)
+            self.progress.start(14)
         self.future = self.app.aux.submit(worker)
         self.poll(on_done)
 
     def poll(self, on_done) -> None:
+        if self.dialog.closing:
+            self.stop.set()
+            return
         if self.download is not None:
             progress, total = self.download
             written = None
@@ -398,6 +399,9 @@ class UpdatesDialog:
             self.timer = self.dialog.after(80, self.poll, on_done)
             return
         self.timer = None
+        self.progress.stop()
+        self.progress.configure(mode="determinate", value=0)
+        self.progress.grid_remove()
         self.download = None
         for widget in (self.check_button, self.file_button):
             widget.configure(state="normal")
@@ -407,10 +411,9 @@ class UpdatesDialog:
             on_done(self.future.result())
         except (OSError, ValueError, HTTPException) as error:
             self.status.set(str(error))
-            self.progress.grid_remove()
 
     def close(self) -> None:
-        self.dialog.destroy()
+        self.dialog.dismiss()
 
     def on_destroy(self, event: tk.Event) -> None:
         if event.widget is not self.dialog:
