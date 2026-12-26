@@ -150,8 +150,7 @@ class InterfaceTests(unittest.TestCase):
         self.assertIsNone(app.last_report)
         self.assertIn("не запускалась", app.details.state.get())
         output = app.output_folder()
-        with patch.object(pc.messagebox, "askokcancel", return_value=False) as prompt:
-            app.sheet.dismiss()
+        app.sheet.dismiss()
         self.wait_for(lambda: app.sheet is None)
         for accepted in (False, True):
             app.start_button.invoke()
@@ -167,6 +166,84 @@ class InterfaceTests(unittest.TestCase):
         self.app.show()
         self.wait_for(lambda: self.root.winfo_viewable() and self.root.attributes("-alpha") == 1)
         self.root.update()
+
+    def test_print_slider_mouse_keyboard_and_dimensions(self):
+        self.show_app()
+        app = self.app
+        slider = app.print_slider
+        self.assertEqual(slider.value, 0)
+        self.assertNotIn("→", app.photo_size.get())
+        slider.event_generate("<Button-1>", x=slider.winfo_width()//2, y=42)
+        self.assertEqual(slider.value, 25)
+        self.assertIn("30 × 40  →  38 × 50", app.photo_size.get())
+        slider.focus_force()
+        self.root.update()
+        for key, value in (("Right", 30), ("End", 50), ("Home", 0), ("space", 25)):
+            slider.event_generate(f"<{key}>")
+            self.assertEqual(slider.value, value)
+        app.toggle_theme()
+        self.wait_for(lambda: not app.cover)
+        self.assertEqual(slider.value, 25)
+        self.assertEqual(slider["background"], pc.LIGHT["card"])
+
+    def test_mia_can_hide_during_work(self):
+        self.show_app()
+        app = self.app
+        app.print_slider.set(25)
+        app.to_format.set("PNG")
+        started, finish = Event(), Event()
+        enhance = pc.print_ai.enhance
+
+        def slow(*args):
+            started.set()
+            finish.wait(5)
+            return enhance(*args)
+
+        with patch.object(pc.print_ai, "enhance", side_effect=slow):
+            app.start_button.invoke()
+            try:
+                self.wait_for(started.is_set)
+                self.assertIsInstance(app.sheet, pc.MiaProgress)
+                self.assertIs(app.sheet.winfo_toplevel(), self.root)
+                self.assertIsNotNone(app.mia_icon)
+                app.print_slider.set(50)
+                self.assertEqual(app.print_slider.value, 25)
+                app.escape(None)
+                self.wait_for(lambda: app.sheet is None)
+                self.assertFalse(app.batch.stop.is_set())
+            finally:
+                finish.set()
+            self.wait_for(lambda: app.batch is None)
+        with pc.Image.open(app.output_folder() / self.source.name) as result:
+            self.assertEqual(result.size, (38, 50))
+        self.assertEqual(app.last_report.converted, 1)
+
+    def test_mia_cancellation_and_clean_return(self):
+        self.show_app()
+        app = self.app
+        app.print_slider.set(50)
+        app.files = [self.source, self.source]
+        entered, finish = Event(), Event()
+        enhance = pc.print_ai.enhance
+
+        def slow(*args):
+            entered.set()
+            finish.wait(5)
+            return enhance(*args)
+
+        with patch.object(pc.print_ai, "enhance", side_effect=slow):
+            app.start_button.invoke()
+            try:
+                self.wait_for(entered.is_set)
+                app.sheet.stop.invoke()
+                self.assertTrue(app.batch.stop.is_set())
+            finally:
+                finish.set()
+            self.wait_for(lambda: app.batch is None and app.sheet is None)
+        self.assertEqual(app.last_report.converted, 1)
+        self.assertTrue(app.last_report.stopped)
+        self.assertIsNone(self.root.grab_current())
+        self.assertEqual(str(app.print_slider["state"]), "normal")
 
     def test_fullscreen_does_not_resize_or_capture_converter(self):
         self.show_app()

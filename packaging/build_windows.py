@@ -13,6 +13,8 @@ import sys
 import tempfile
 from urllib.request import urlopen
 
+from PIL import Image
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))
@@ -74,8 +76,14 @@ def build(work: Path, sevenzip: str) -> None:
     runtime = payload / "runtime"
     (converter.parent.parent / "Fotogran.exe").rename(payload / "Fotogran.exe")
     converter.parent.rename(runtime)
-    for filename in ["photo_converter.py", "fotogran_updates.py"]:
+    for filename in ["photo_converter.py", "fotogran_updates.py", "print_ai.py"]:
         shutil.copyfile(ROOT / filename, runtime / filename)
+    assets = runtime / "assets"
+    assets.mkdir()
+    shutil.copyfile(ROOT / "assets" / "print.lut", assets / "print.lut")
+    with Image.open(ROOT / "assets" / "mia.png") as icon:
+        icon.thumbnail((144, 144), Image.Resampling.LANCZOS)
+        icon.save(assets / "mia.png")
     shutil.copyfile(HERE / "start.py", runtime / "start.py")
     for image in ["modern-header.bmp", "modern-wizard.bmp"]:
         shutil.copyfile(work / "original" / "$PLUGINSDIR" / image, work / image)
