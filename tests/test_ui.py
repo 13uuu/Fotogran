@@ -228,23 +228,39 @@ class InterfaceTests(unittest.TestCase):
         v.event_generate("<F11>")
         self.wait_for(lambda: self.app.viewer is None)
 
+    def test_fixed_window_starts_centered(self):
+        self.show_app()
+        root = self.root
+        self.assertEqual(root.resizable(), (False, False))
+        x, y, w, h = pc.monitor_bounds(root, work=True)
+        if pc.sys.platform == "win32":
+            hwnd = pc.wintypes.HWND(int(str(root.wm_frame()), 0))
+            rect = pc.wintypes.RECT()
+            self.assertTrue(pc.ctypes.windll.user32.GetWindowRect(hwnd, pc.ctypes.byref(rect)))
+            left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
+            if w >= 1100 and h >= 800 and root.tk.call("tk", "scaling") < 1.4:
+                self.assertEqual((root.winfo_width(), root.winfo_height()), (1020, 710))
+        else:
+            left, top = root.winfo_x(), root.winfo_y()
+            right, bottom = left+root.winfo_width(), top+root.winfo_height()
+        self.assertLessEqual(abs(left+right - (2*x+w)), 1)
+        self.assertLessEqual(abs(top+bottom - (2*y+h)), 1)
+        self.assertLessEqual(right, x+w)
+        self.assertLessEqual(bottom, y+h)
+
     @unittest.skipUnless(pc.sys.platform == "win32", "Команды системной рамки Windows")
-    def test_windows_animated_placement(self):
+    def test_windows_maximize_disabled_and_restore_from_taskbar(self):
         self.show_app()
         root = self.root
         hwnd = pc.wintypes.HWND(int(str(root.wm_frame()), 0))
         user = pc.ctypes.windll.user32
         initial = root.winfo_geometry()
-        if root.winfo_screenwidth() <= root.winfo_width()+80:
-            self.skipTest("Мало места для разворачивания")
-        widths = []
-        root.bind("<Configure>", lambda e: widths.append(e.width) if e.widget == root else None)
-        for command, state in ((pc.SC_MAXIMIZE, "zoomed"), (pc.SC_RESTORE, "normal")):
-            widths.clear()
-            user.PostMessageW(hwnd, 0x0112, command, 0)
-            self.wait_for(lambda: root.state() == state and not self.app.moving)
-            self.assertGreater(len(set(widths)), 2)
-            self.assertEqual(widths, sorted(widths, reverse=state == "normal"))
+        style = user.GetWindowLongW(hwnd, -16)
+        self.assertFalse(style & 0x00010000)  # WS_MAXIMIZEBOX
+        self.assertTrue(style & 0x00020000)  # WS_MINIMIZEBOX
+        user.SendMessageW(hwnd, 0x0112, pc.SC_MAXIMIZE, 0)
+        root.update()
+        self.assertEqual(root.state(), "normal")
         self.assertEqual(root.winfo_geometry(), initial)
         user.PostMessageW(hwnd, 0x0112, pc.SC_MINIMIZE, 0)
         self.wait_for(lambda: root.state() == "iconic")

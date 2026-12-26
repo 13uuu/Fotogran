@@ -727,12 +727,7 @@ if sys.platform == "win32":
                     ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
 
 
-    class WindowPlacement(ctypes.Structure):
-        _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT), ("show", wintypes.UINT),
-                    ("min_pos", wintypes.POINT), ("max_pos", wintypes.POINT), ("normal", wintypes.RECT)]
-
-
-    SC_MINIMIZE, SC_MAXIMIZE, SC_RESTORE = 0xF020, 0xF030, 0xF120
+    SC_MINIMIZE, SC_MAXIMIZE = 0xF020, 0xF030
 
     def bind_window_commands(app):
         # Команды от кнопок рамки и двойного клика по заголовку. Остальные
@@ -749,12 +744,13 @@ if sys.platform == "win32":
         @proc
         def callback(handle, msg, wp, lp, ident, data):
             command = wp & 0xFFF0
-            if (msg == 0x0112 and command in (SC_MINIMIZE, SC_MAXIMIZE, SC_RESTORE)
-                    and not ctypes.windll.user32.IsIconic(hwnd) and not app.closing and not app.viewer):
-                if not app.moving:
-                    app.moving = True
-                    app.window_job = command
-                return 0
+            if msg == 0x0112:  # WM_SYSCOMMAND
+                if command == SC_MAXIMIZE:
+                    return 0
+                if (command == SC_MINIMIZE and not app.closing and not app.viewer
+                        and not ctypes.windll.user32.IsIconic(hwnd)):
+                    app.minimize_requested = True
+                    return 0
             return controls.DefSubclassProc(handle, msg, wp, lp)
 
         app.window_proc = callback
@@ -1405,7 +1401,7 @@ class ConverterApp:
         self.root = root
         root.title(APP_NAME)
         root.geometry("1020x710")
-        root.minsize(760, 610)
+        root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", self.close)
         icon = make_app_icon()
         self.window_icons = tuple(
@@ -1459,8 +1455,7 @@ class ConverterApp:
         self.photo_size = tk.StringVar()
 
         self.viewer = None
-        self.moving = False
-        self.window_job = None
+        self.minimize_requested = False
         self.menu = None
         self.sheet = None
         self.cover = None
@@ -1478,7 +1473,6 @@ class ConverterApp:
         self.update_preview()
         self.update_controls()
         root.update_idletasks()
-        root.minsize(760, max(610, self.header.winfo_reqheight() + self.main.winfo_reqheight() + 22))
         self.poll_id = root.after(32, self.poll)
         if self.install_directory is not None:
             result = SimpleQueue()
@@ -1630,7 +1624,7 @@ class ConverterApp:
     def open_viewer(self, event=None):
         if self.viewer:
             self.viewer.dismiss()
-        elif (not self.moving and self.preview_data is not None and self.canvas.bbox("picture")
+        elif (not self.minimize_requested and self.preview_data is not None and self.canvas.bbox("picture")
               and not (self.sheet or self.menu or self.cover or self.closing or getattr(self.root, "_transition", None))):
             PhotoViewer(self)
         return "break"
@@ -1695,73 +1689,39 @@ class ConverterApp:
         transition(cover, 0.48, redraw, cover.destroy)
 
     def show(self) -> None:
-        self.root.attributes("-alpha", 0.0)
-        self.root.deiconify()
-        self.root.update_idletasks()
-        self.refresh_caption()
-        if sys.platform == "win32":
-            bind_window_commands(self)
-
-    def window_command(self, command):
-        self.window_job = None
         root = self.root
-        if self.closing:
-            self.moving = False
-            return
+        root.attributes("-alpha", 0.0)
+        root.deiconify()
+        root.update_idletasks()
+        # Учитываем реальную рамку Windows и панель задач до появления окна.
+        left, top, width, height = monitor_bounds(root, work=True)
+        border_w = border_h = 0
+        if sys.platform == "win32":
+            frame = wintypes.RECT()
+            hwnd = wintypes.HWND(int(str(root.wm_frame()), 0))
+            if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(frame)):
+                border_w = frame.right - frame.left - root.winfo_width()
+                border_h = frame.bottom - frame.top - root.winfo_height()
+            bind_window_commands(self)
+        available_w, available_h = width-border_w, height-border_h
+        w = min(root.winfo_width(), available_w)
+        h = min(max(root.winfo_height(), self.header.winfo_reqheight()
+                    + self.main.winfo_reqheight() + 22), available_h)
+        x = left + (available_w-w)//2
+        y = top + (available_h-h)//2
+        root.geometry(f"{w}x{h}+{x}+{y}")
+        self.refresh_caption()
 
-        if command == SC_MINIMIZE:
-            def hide():
-                root.iconify()
-                self.moving = False
-
-            alpha = root.attributes("-alpha")
-            transition(root, 0.16, lambda t: root.attributes("-alpha", alpha*(1-t)), hide)
-            return
-
-        root.attributes("-alpha", 1.0)
-        hwnd = wintypes.HWND(int(str(root.wm_frame()), 0))
-        user = ctypes.windll.user32
-        original = WindowPlacement(ctypes.sizeof(WindowPlacement))
-        maximize = command == SC_MAXIMIZE
-        if not user.GetWindowPlacement(hwnd, ctypes.byref(original)):
-            self.moving = False
-            root.state("zoomed" if maximize else "normal")
-            return
-        if (original.show == 3) == maximize:
-            self.moving = False
-            return
-        # WINDOWPLACEMENT использует координаты рабочей области. Сохраняем
-        # исходный прямоугольник, чтобы Windows вернула окно на прежнее место.
-        sx, sy, _, _ = monitor_bounds(root)
-        _, _, w, h = monitor_bounds(root, work=True)
-        rect = original.normal
-        start = (rect.left, rect.top, rect.right, rect.bottom)
-        end = (sx, sy, sx+w, sy+h)
-        if not maximize:
-            start, end = end, start
-        current = WindowPlacement.from_buffer_copy(original)
-        current.show = 1
-
-        def frame(t):
-            current.normal = wintypes.RECT(*(round(a+(b-a)*t) for a, b in zip(start, end)))
-            user.SetWindowPlacement(hwnd, ctypes.byref(current))
-
-        def finish():
-            if maximize:
-                # Сначала закрепляем развёрнутое состояние. Иначе Windows на
-                # один кадр применит normal перед переключением в SW_SHOWMAXIMIZED.
-                user.ShowWindow(hwnd, 3)
-            original.show = 3 if maximize else 1
-            user.SetWindowPlacement(hwnd, ctypes.byref(original))
-            self.moving = False
-            self.schedule_draw()
-
-        transition(root, 0.24, frame, finish)
+    def minimize(self):
+        self.minimize_requested = False
+        root = self.root
+        alpha = root.attributes("-alpha")
+        transition(root, 0.16, lambda t: root.attributes("-alpha", alpha*(1-t)), root.iconify)
 
     def on_window_map(self, event: tk.Event) -> None:
         if event.widget is self.root and not self.closing and not self.viewer:
             self.refresh_caption()
-            if not self.moving and self.root.attributes("-alpha") < 1:
+            if self.root.attributes("-alpha") < 1:
                 transition(self.root, 0.22, lambda t: self.root.attributes("-alpha", t))
 
     def fade_out(self):
@@ -2084,7 +2044,7 @@ class ConverterApp:
             scale = min(1, max(1, width-32)/picture.width, max(1, height-32)/picture.height)
             if scale < 1:
                 size = max(1, round(picture.width*scale)), max(1, round(picture.height*scale))
-                picture = picture.resize(size, Image.Resampling.NEAREST if self.moving else RESAMPLE)
+                picture = picture.resize(size, RESAMPLE)
             self.preview_photo = ImageTk.PhotoImage(picture, master=self.root)
             self.canvas.create_image(x, y, image=self.preview_photo, tags="picture")
             self.canvas.create_image(x, y, image=self.expand_icon, tags="expand")
@@ -2299,8 +2259,8 @@ class ConverterApp:
                 self.draw_preview(reveal=True)
         # Win32 вызывает обработчик команд изнутри Tk. Обращаться к Tk
         # безопасно только после возврата в основной цикл событий.
-        if self.window_job:
-            self.window_command(self.window_job)
+        if self.minimize_requested and not self.closing:
+            self.minimize()
         viewer = self.viewer
         if viewer and not viewer._transition and not viewer.closing:
             if viewer.job and viewer.job.done():
