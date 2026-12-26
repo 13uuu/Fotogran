@@ -151,15 +151,106 @@ class InterfaceTests(unittest.TestCase):
         self.assertIn("не запускалась", app.details.state.get())
         output = app.output_folder()
         with patch.object(pc.messagebox, "askokcancel", return_value=False) as prompt:
+            app.sheet.dismiss()
+        self.wait_for(lambda: app.sheet is None)
+        for accepted in (False, True):
             app.start_button.invoke()
+            self.wait_for(lambda: app.sheet is not None)
+            self.assertIs(app.sheet.winfo_toplevel(), self.root)
+            app.sheet.dismiss(accepted)
             self.wait_for(lambda: app.batch is None)
-            prompt.assert_called_once()
-        self.assertEqual(len(list(output.glob("*.jpg"))), 1)
-        with patch.object(pc.messagebox, "askokcancel", return_value=True):
-            app.start_button.invoke()
-            self.wait_for(lambda: app.batch is None)
+            self.assertEqual(len(list(output.glob("*.jpg"))), 2 if accepted else 1)
         self.assertTrue((output / "тест (2).jpg").is_file())
         self.assertEqual(app.last_report.processed, 1)
+
+    def show_app(self):
+        self.app.show()
+        self.wait_for(lambda: self.root.winfo_viewable() and self.root.attributes("-alpha") == 1)
+        self.root.update()
+
+    def test_fullscreen_does_not_resize_or_capture_converter(self):
+        self.show_app()
+        geometry = self.root.winfo_geometry()
+        changes = []
+        self.root.bind("<Configure>", lambda e: changes.append(e.width) if e.widget == self.root else None)
+        with patch.object(pc, "window_image") as capture:
+            self.app.open_viewer()
+            viewer = self.app.viewer
+            self.wait_for(lambda: not viewer._transition)
+            self.assertEqual(viewer.winfo_width(), pc.monitor_bounds(self.root)[2])
+            self.assertEqual(self.root.winfo_geometry(), geometry)
+            self.assertFalse(viewer.winfo_children())
+            viewer.event_generate("<Button-1>", x=0, y=0)
+            self.wait_for(lambda: self.app.viewer is None)
+            capture.assert_not_called()
+        self.assertEqual(changes, [])
+        self.assertEqual(self.root.winfo_geometry(), geometry)
+        self.assertFalse(viewer.overlay.winfo_exists())
+
+    def test_zoom_coalesces_events_and_keeps_cursor_fixed(self):
+        self.show_app()
+        self.app.open_viewer()
+        v = self.app.viewer
+        self.wait_for(lambda: not v._transition)
+        x, y = v.cx+30, v.cy-45
+        cx, cy = v.cx, v.cy
+        v.scale_at(x, y, 1.25)
+        first = v._transition
+        for _ in range(4):
+            v.scale_at(x, y, v.target*1.25)
+            self.assertEqual(first, v._transition)
+        self.root.update_idletasks()
+        self.assertGreater(v.zoom, 1)
+        self.wait_for(lambda: not v._transition)
+        self.assertAlmostEqual(v.zoom, 1.25**5)
+        self.assertAlmostEqual((v.cx-x)/v.zoom, cx-x)
+        self.assertAlmostEqual((v.cy-y)/v.zoom, cy-y)
+        self.wait_for(lambda: bool(v.tiles))
+        tiles = set(v.tiles.values())
+        v.event_generate("<Button-1>", x=int(x), y=int(y))
+        v.event_generate("<B1-Motion>", x=int(x)+20, y=int(y)+10)
+        self.assertTrue(tiles.intersection(v.tiles.values()))
+        v.scale_at(x, y, 100)
+        self.assertEqual(v.target, 16)
+        v.event_generate("<Escape>")
+        self.wait_for(lambda: self.app.viewer is None)
+
+    def test_early_escape_and_reopen(self):
+        self.show_app()
+        self.app.open_viewer()
+        self.app.viewer.dismiss()
+        self.wait_for(lambda: self.app.viewer is None)
+        self.app.open_viewer()
+        v = self.app.viewer
+        v.scale_at(v.cx, v.cy, 2)
+        self.wait_for(lambda: not v._transition)
+        self.assertEqual(v.zoom, 2)
+        v.event_generate("<F11>")
+        self.wait_for(lambda: self.app.viewer is None)
+
+    @unittest.skipUnless(pc.sys.platform == "win32", "Команды системной рамки Windows")
+    def test_windows_animated_placement(self):
+        self.show_app()
+        root = self.root
+        hwnd = pc.wintypes.HWND(int(str(root.wm_frame()), 0))
+        user = pc.ctypes.windll.user32
+        initial = root.winfo_geometry()
+        if root.winfo_screenwidth() <= root.winfo_width()+80:
+            self.skipTest("Мало места для разворачивания")
+        widths = []
+        root.bind("<Configure>", lambda e: widths.append(e.width) if e.widget == root else None)
+        for command, state in ((pc.SC_MAXIMIZE, "zoomed"), (pc.SC_RESTORE, "normal")):
+            widths.clear()
+            user.PostMessageW(hwnd, 0x0112, command, 0)
+            self.wait_for(lambda: root.state() == state and not self.app.moving)
+            self.assertGreater(len(set(widths)), 2)
+            self.assertEqual(widths, sorted(widths, reverse=state == "normal"))
+        self.assertEqual(root.winfo_geometry(), initial)
+        user.PostMessageW(hwnd, 0x0112, pc.SC_MINIMIZE, 0)
+        self.wait_for(lambda: root.state() == "iconic")
+        user.ShowWindow(hwnd, 9)
+        self.wait_for(lambda: root.state() == "normal" and root.attributes("-alpha") == 1)
+        self.assertEqual(root.winfo_geometry(), initial)
 
 
 if __name__ == "__main__":

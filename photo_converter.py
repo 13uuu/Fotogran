@@ -722,21 +722,55 @@ if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
 
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("screen", wintypes.RECT),
+                    ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+
     class WindowPlacement(ctypes.Structure):
         _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT), ("show", wintypes.UINT),
                     ("min_pos", wintypes.POINT), ("max_pos", wintypes.POINT), ("normal", wintypes.RECT)]
 
-        @classmethod
-        def read(cls, root):
-            placement = cls(ctypes.sizeof(cls))
-            hwnd = wintypes.HWND(int(str(root.wm_frame()), 0))
-            if ctypes.windll.user32.GetWindowPlacement(hwnd, ctypes.byref(placement)):
-                return placement
-            return None
 
-        def apply(self, root):
-            hwnd = wintypes.HWND(int(str(root.wm_frame()), 0))
-            return ctypes.windll.user32.SetWindowPlacement(hwnd, ctypes.byref(self))
+    SC_MINIMIZE, SC_MAXIMIZE, SC_RESTORE = 0xF020, 0xF030, 0xF120
+
+    def bind_window_commands(app):
+        # Команды от кнопок рамки и двойного клика по заголовку. Остальные
+        # сообщения, включая восстановление с панели задач, обрабатывает Tk.
+        root = app.root
+        hwnd = wintypes.HWND(int(str(root.wm_frame()), 0))
+        controls = ctypes.windll.comctl32
+        word = ctypes.c_size_t
+        proc = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+                                  word, ctypes.c_ssize_t, word, word)
+        controls.DefSubclassProc.restype = ctypes.c_ssize_t
+        controls.DefSubclassProc.argtypes = proc._argtypes_[:4]
+
+        @proc
+        def callback(handle, msg, wp, lp, ident, data):
+            command = wp & 0xFFF0
+            if (msg == 0x0112 and command in (SC_MINIMIZE, SC_MAXIMIZE, SC_RESTORE)
+                    and not ctypes.windll.user32.IsIconic(hwnd) and not app.closing and not app.viewer):
+                if not app.moving:
+                    app.moving = True
+                    app.window_job = command
+                return 0
+            return controls.DefSubclassProc(handle, msg, wp, lp)
+
+        app.window_proc = callback
+        controls.SetWindowSubclass(hwnd, callback, word(1), word(0))
+
+
+def monitor_bounds(root, work=False):
+    if sys.platform == "win32":
+        user = ctypes.windll.user32
+        user.MonitorFromWindow.restype = wintypes.HANDLE
+        monitor = user.MonitorFromWindow(wintypes.HWND(root.winfo_id()), 2)
+        info = MonitorInfo(ctypes.sizeof(MonitorInfo))
+        if user.GetMonitorInfoW(wintypes.HANDLE(monitor), ctypes.byref(info)):
+            rect = info.work if work else info.screen
+            return rect.left, rect.top, rect.right-rect.left, rect.bottom-rect.top
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
 
 
 def transition(widget, duration, draw, done=None):
@@ -1096,11 +1130,21 @@ def expand_badge(root):
 class PhotoViewer(tk.Canvas):
     """Масштаб задаётся относительно вписанного фото. Рисуем только видимую часть."""
     def __init__(self, app):
-        super().__init__(app.root, bg="#0b0c10", highlightthickness=0, takefocus=True)
         self.app = app
         self.root = app.root
         self.previous = self.root.focus_get()
-        self.placement = WindowPlacement.read(self.root) if sys.platform == "win32" else None
+        # Отдельная поверхность без рамки и значка в панели задач. Размеры
+        # конвертера не меняются ни на одном кадре, даже при выходе через Esc.
+        overlay = self.overlay = tk.Toplevel(self.root, bg="#0b0c10")
+        overlay.withdraw()
+        overlay.overrideredirect(True)
+        overlay.transient(self.root)
+        left, top, w, h = monitor_bounds(self.root)
+        overlay.geometry(f"{w}x{h}+{left}+{top}")
+        overlay.attributes("-alpha", 0.0)
+        super().__init__(overlay, bg="#0b0c10", highlightthickness=0, takefocus=True)
+        self.pack(fill="both", expand=True)
+        self.detail = None
         self.preview = self.image = app.preview_data
         self.job = None
         if self.preview.size != app.original_size:
@@ -1108,7 +1152,7 @@ class PhotoViewer(tk.Canvas):
         self.zoom = self.target = 1.0
         self.closing = False
         self.drag_origin = None
-        self.background = self.create_image(0, 0, anchor="nw")
+        self._transition = None
         self.item = self.create_image(0, 0, anchor="nw")
         self.photo = None
         self.tiles = {}
@@ -1123,35 +1167,19 @@ class PhotoViewer(tk.Canvas):
             self.bind(key, lambda e: "break")
         canvas = app.canvas
         x, y, x2, y2 = canvas.bbox("picture")
-        # Сохраняем координаты до смены рамки и начала переразметки окна.
         self.origin = (canvas.winfo_rootx() + (x+x2)/2, canvas.winfo_rooty() + (y+y2)/2, x2-x)
-        self.corner = self.root.winfo_rootx(), self.root.winfo_rooty()
-        self.backdrop = window_image(self.root)
-        if self.backdrop is not None:
-            # До первой перерисовки в полноэкранном режиме уже виден исходный кадр.
-            self.background_photo = ImageTk.PhotoImage(self.backdrop, master=self)
-            self.itemconfigure(self.background, image=self.background_photo)
-            dx = canvas.winfo_rootx() - self.corner[0]
-            dy = canvas.winfo_rooty() - self.corner[1]
-            self.backdrop.paste(app.palette["preview"], (x+dx, y+dy, x2+dx, y2+dy))
         self.fraction = 0
-        self.place(x=0, y=0, relwidth=1, relheight=1)
         app.viewer = self
-        self.root.attributes("-fullscreen", True)
-        self.root.update_idletasks()
-        self.focus_set()
+        overlay.protocol("WM_DELETE_WINDOW", self.dismiss)
+        overlay.bind("<Escape>", app.escape)
+        overlay.bind("<F11>", app.open_viewer)
+        overlay.deiconify()
+        overlay.lift()
+        overlay.update_idletasks()
+        self.focus_force()
         self.grab_set()
-        self.bind("<Configure>", self.fit)
-        self.fit()
-
-    def fit(self, event=None):
-        if self.closing:
-            return
-        w, h = self.winfo_width(), self.winfo_height()
         self.width = min(w, h*self.preview.width/self.preview.height)
         self.cx, self.cy = w/2, h/2
-        self.zoom = self.target = 1.0
-        self.drag_origin = None
         self.slide(False)
 
     def slide(self, closing):
@@ -1161,31 +1189,19 @@ class PhotoViewer(tk.Canvas):
         cx, cy = self.cx, self.cy
         end = self.width*self.zoom
         start = self.fraction if closing else 1
-        left = self.corner[0] - self.winfo_rootx()
-        top = self.corner[1] - self.winfo_rooty()
-
-        self.itemconfigure(self.background, state="normal")
-        self.coords(self.background, left, top)
 
         def frame(t):
             self.fraction = t = (1-t)*start if closing else t
             # При большом зуме сначала плавно отдаляем видимый участок.
             span = width * (end/width)**t
             shift = (span-width)/(end-width) if end != width else t
-            if self.backdrop is not None:
-                mask = wave_mask(self.backdrop.size, x-left, y-top, t)
-                background = self.backdrop.copy()
-                background.paste(self["bg"], (0, 0, *background.size), mask)
-                self.background_photo.paste(background)
-            self.render(x+(cx-x)*shift, y+(cy-y)*shift, span, fast=True)
-            # На медленных кадрах таймер может обогнать отрисовку Canvas.
-            self.update_idletasks()
+            self.render(x+(cx-x)*shift, y+(cy-y)*shift, span)
+            self.overlay.attributes("-alpha", min(1.0, t*3))
 
-        transition(self, 0.39, frame, self.leave if closing else self.sharpen)
+        transition(self, 0.30, frame, self.leave if closing else self.sharpen)
 
     def sharpen(self):
         self.fraction = 1
-        self.itemconfigure(self.background, state="hidden")
         if self.job is not None and self.job.done():
             try:
                 self.image, _ = self.job.result()
@@ -1193,18 +1209,20 @@ class PhotoViewer(tk.Canvas):
                 # Если исходник перемещён, доступно уже загруженное превью.
                 self.image = self.preview
             self.job = None
-        self.clear_tiles()
-        if self.zoom > 1:
-            self.draw_tiles()
-        else:
-            self.render(self.cx, self.cy, self.width)
+        if self.job is None and not self.drag_origin:
+            self.draw_tiles(background=True)
+
+    def cancel_detail(self):
+        if self.detail:
+            self.detail.cancel()
+            self.detail = None
 
     def clear_tiles(self):
         if self.tiles:
             self.delete("tile")
             self.tiles.clear()
 
-    def draw_tiles(self):
+    def draw_tiles(self, background=False):
         # Сетка привязана к снимку. При движении пересчитываем только новые
         # участки у краёв экрана, независимо от полного размера фото при 16×.
         step = 192
@@ -1221,23 +1239,40 @@ class PhotoViewer(tk.Canvas):
             if not (-step-64 < left+x < w+64 and -step-64 < top+y < h+64):
                 self.delete(item)
                 del self.tiles[x, y]
-        iw, ih = self.image.size
+        image = self.image
+        iw, ih = image.size
+        missing = {}
         for y in range(max(0, -top)//step*step, min(height, h-top), step):
             for x in range(max(0, -left)//step*step, min(width, w-left), step):
                 if (x, y) in self.tiles:
                     continue
                 x2, y2 = min(x+step, width), min(y+step, height)
                 box = x*iw/width, y*ih/height, x2*iw/width, y2*ih/height
-                tile = self.image.resize((x2-x, y2-y), RESAMPLE, box=box)
-                photo = ImageTk.PhotoImage(tile, master=self)
-                item = self.create_image(left+x, top+y, image=photo, anchor="nw", tags="tile")
-                self.tiles[x, y] = item, photo
+                missing[x, y] = (x2-x, y2-y), box
+
+        def resize_tiles():
+            return {key: image.resize(size, RESAMPLE, box=box)
+                    for key, (size, box) in missing.items()}
+
+        if background:
+            # Полный кадр в высоком качестве готовим вне потока интерфейса.
+            # При новом движении колеса устаревший результат не показываем.
+            self.detail = self.app.aux.submit(resize_tiles)
+        else:
+            self.show_tiles(resize_tiles())
+
+    def show_tiles(self, tiles):
+        left, top = self.tile_origin
+        for (x, y), tile in tiles.items():
+            photo = ImageTk.PhotoImage(tile, master=self)
+            item = self.create_image(left+x, top+y, image=photo, anchor="nw", tags="tile")
+            self.tiles[x, y] = item, photo
         if self.photo is not None:
             self.itemconfigure(self.item, image="")
             self.photo = None
 
-    def render(self, x, y, width, fast=False):
-        source = self.preview if fast else self.image
+    def render(self, x, y, width):
+        source = self.image
         height = width * source.height / source.width
         left, top = x - width/2, y - height/2
         x1, y1 = max(0, left), max(0, top)
@@ -1249,12 +1284,13 @@ class PhotoViewer(tk.Canvas):
                 min(source.width, (x2-left)/width*source.width),
                 min(source.height, (y2-top)/height*source.height))
         size = max(1, round(x2-x1)), max(1, round(y2-y1))
-        picture = source.resize(size, Image.Resampling.BILINEAR if fast else RESAMPLE, box=crop)
+        picture = source.resize(size, Image.Resampling.NEAREST, box=crop)
         self.clear_tiles()
-        # Держим предыдущий кадр до установки нового, чтобы фон не мигал.
-        photo = ImageTk.PhotoImage(picture, master=self)
-        self.itemconfigure(self.item, image=photo)
-        self.photo = photo
+        if self.photo and (self.photo.width(), self.photo.height()) == size:
+            self.photo.paste(picture)
+        else:
+            self.photo = ImageTk.PhotoImage(picture, master=self)
+            self.itemconfigure(self.item, image=self.photo)
         self.coords(self.item, x1, y1)
 
     def wheel(self, event):
@@ -1266,36 +1302,49 @@ class PhotoViewer(tk.Canvas):
         if self.closing:
             return
         self.drag_origin = None
-        self.target = min(16, max(1, target))
-        if self.target == self.zoom and not self._transition:
+        target = min(16, max(1, target))
+        if target == self.target:
             return
+        self.cancel_detail()
         if self.fraction < 1:
+            if self._transition:
+                self.after_cancel(self._transition)
+                self._transition = None
             self.fraction = 1
-            self.itemconfigure(self.background, state="hidden")
-        scale, cx, cy = self.zoom, self.cx, self.cy
-        w = self.width*scale
+            self.overlay.attributes("-alpha", 1.0)
+        self.target = target
+        w = self.width*self.zoom
         h = w*self.preview.height/self.preview.width
-        x = max(cx-w/2, min(x, cx+w/2))
-        y = max(cy-h/2, min(y, cy+h/2))
+        self.anchor = (max(self.cx-w/2, min(x, self.cx+w/2)),
+                       max(self.cy-h/2, min(y, self.cy+h/2)))
+        self.configure(cursor="fleur" if target > 1 else "")
+        # Новые события меняют цель, не откладывая уже запланированный кадр.
+        now = time.monotonic()
+        self.deadline = now + 0.09
+        if not self._transition:
+            self.last_frame = now - 0.016
+            self._transition = self.after_idle(self.zoom_step)
 
-        def frame(t):
-            if t < 0.001:
-                return  # Колесо может послать несколько событий за один кадр.
-            self.zoom = scale + (self.target-scale)*t
-            self.cx = x + (cx-x)*self.zoom/scale
-            self.cy = y + (cy-y)*self.zoom/scale
-            if self.target == 1:
-                self.cx += (self.winfo_width()/2-self.cx)*t
-                self.cy += (self.winfo_height()/2-self.cy)*t
-            width = self.width*self.zoom
-            height = width*self.preview.height/self.preview.width
-            self.cx = max(1-width/2, min(self.winfo_width()+width/2-1, self.cx))
-            self.cy = max(1-height/2, min(self.winfo_height()+height/2-1, self.cy))
-            if t < 1:
-                self.render(self.cx, self.cy, width, fast=True)
-
-        self.configure(cursor="fleur" if self.target > 1 else "")
-        transition(self, 0.14, frame, self.sharpen)
+    def zoom_step(self):
+        now = time.monotonic()
+        remaining = max(0, self.deadline - now)
+        t = 1 - (remaining / (remaining + max(0.001, now-self.last_frame)))**3
+        self.last_frame = now
+        x, y = self.anchor
+        old = self.zoom
+        self.zoom = self.target if not remaining else old + (self.target-old)*t
+        self.cx = x + (self.cx-x)*self.zoom/old
+        self.cy = y + (self.cy-y)*self.zoom/old
+        if self.target == 1:
+            self.cx += (self.winfo_width()/2-self.cx)*t
+            self.cy += (self.winfo_height()/2-self.cy)*t
+        self.render(self.cx, self.cy, self.width*self.zoom)
+        if remaining:
+            delay = max(1, 16 - int((time.monotonic()-now)*1000))
+            self._transition = self.after(delay, self.zoom_step)
+        else:
+            self._transition = None
+            self.sharpen()
 
     def press(self, event, double=False):
         if self.closing:
@@ -1322,29 +1371,31 @@ class PhotoViewer(tk.Canvas):
         height = width*self.preview.height/self.preview.width
         self.cx = max(32-width/2, min(self.winfo_width()+width/2-32, self.cx + event.x-x))
         self.cy = max(32-height/2, min(self.winfo_height()+height/2-32, self.cy + event.y-y))
-        self.draw_tiles()
+        if self.tiles:
+            self.draw_tiles()
+        else:
+            self.cancel_detail()
+            self.render(self.cx, self.cy, width)
 
     def release(self, event):
-        self.drag_origin = None
+        if self.drag_origin:
+            self.drag_origin = None
+            if not (self.tiles or self.detail or self._transition or self.closing):
+                self.sharpen()
 
     def dismiss(self):
         if not self.closing:
             self.closing = True
             if self.job is not None:
                 self.job.cancel()
+            self.cancel_detail()
             self.slide(True)
 
     def leave(self):
-        self.root.attributes("-fullscreen", False)
-        self.place_forget()
-        self.root.update_idletasks()
-        if self.placement:
-            self.placement.apply(self.root)
-        self.app.refresh_caption()
         self.app.viewer = None
-        self.app.schedule_draw()
-        self.destroy()
-        self.root.update_idletasks()
+        self.grab_release()
+        self.overlay.destroy()
+        self.root.focus_set()
         if self.previous and self.previous.winfo_exists():
             self.previous.focus_set()
 
@@ -1408,6 +1459,8 @@ class ConverterApp:
         self.photo_size = tk.StringVar()
 
         self.viewer = None
+        self.moving = False
+        self.window_job = None
         self.menu = None
         self.sheet = None
         self.cover = None
@@ -1426,7 +1479,7 @@ class ConverterApp:
         self.update_controls()
         root.update_idletasks()
         root.minsize(760, max(610, self.header.winfo_reqheight() + self.main.winfo_reqheight() + 22))
-        self.poll_id = root.after(65, self.poll)
+        self.poll_id = root.after(32, self.poll)
         if self.install_directory is not None:
             result = SimpleQueue()
             self.startup_update = result
@@ -1577,7 +1630,7 @@ class ConverterApp:
     def open_viewer(self, event=None):
         if self.viewer:
             self.viewer.dismiss()
-        elif (self.preview_data is not None and self.canvas.bbox("picture")
+        elif (not self.moving and self.preview_data is not None and self.canvas.bbox("picture")
               and not (self.sheet or self.menu or self.cover or self.closing or getattr(self.root, "_transition", None))):
             PhotoViewer(self)
         return "break"
@@ -1644,13 +1697,71 @@ class ConverterApp:
     def show(self) -> None:
         self.root.attributes("-alpha", 0.0)
         self.root.deiconify()
+        self.root.update_idletasks()
         self.refresh_caption()
+        if sys.platform == "win32":
+            bind_window_commands(self)
+
+    def window_command(self, command):
+        self.window_job = None
+        root = self.root
+        if self.closing:
+            self.moving = False
+            return
+
+        if command == SC_MINIMIZE:
+            def hide():
+                root.iconify()
+                self.moving = False
+
+            alpha = root.attributes("-alpha")
+            transition(root, 0.16, lambda t: root.attributes("-alpha", alpha*(1-t)), hide)
+            return
+
+        root.attributes("-alpha", 1.0)
+        hwnd = wintypes.HWND(int(str(root.wm_frame()), 0))
+        user = ctypes.windll.user32
+        original = WindowPlacement(ctypes.sizeof(WindowPlacement))
+        maximize = command == SC_MAXIMIZE
+        if not user.GetWindowPlacement(hwnd, ctypes.byref(original)):
+            self.moving = False
+            root.state("zoomed" if maximize else "normal")
+            return
+        if (original.show == 3) == maximize:
+            self.moving = False
+            return
+        # WINDOWPLACEMENT использует координаты рабочей области. Сохраняем
+        # исходный прямоугольник, чтобы Windows вернула окно на прежнее место.
+        sx, sy, _, _ = monitor_bounds(root)
+        _, _, w, h = monitor_bounds(root, work=True)
+        rect = original.normal
+        start = (rect.left, rect.top, rect.right, rect.bottom)
+        end = (sx, sy, sx+w, sy+h)
+        if not maximize:
+            start, end = end, start
+        current = WindowPlacement.from_buffer_copy(original)
+        current.show = 1
+
+        def frame(t):
+            current.normal = wintypes.RECT(*(round(a+(b-a)*t) for a, b in zip(start, end)))
+            user.SetWindowPlacement(hwnd, ctypes.byref(current))
+
+        def finish():
+            if maximize:
+                # Сначала закрепляем развёрнутое состояние. Иначе Windows на
+                # один кадр применит normal перед переключением в SW_SHOWMAXIMIZED.
+                user.ShowWindow(hwnd, 3)
+            original.show = 3 if maximize else 1
+            user.SetWindowPlacement(hwnd, ctypes.byref(original))
+            self.moving = False
+            self.schedule_draw()
+
+        transition(root, 0.24, frame, finish)
 
     def on_window_map(self, event: tk.Event) -> None:
         if event.widget is self.root and not self.closing and not self.viewer:
             self.refresh_caption()
-            # Анимацией размеров и сворачиванием управляет сама Windows.
-            if self.root.attributes("-alpha") < 1:
+            if not self.moving and self.root.attributes("-alpha") < 1:
                 transition(self.root, 0.22, lambda t: self.root.attributes("-alpha", t))
 
     def fade_out(self):
@@ -1969,8 +2080,11 @@ class ConverterApp:
                 width=max(1, width - 28), justify="center",
             )
         else:
-            picture = self.preview_data.copy()
-            picture.thumbnail((max(1, width - 32), max(1, height - 32)), RESAMPLE)
+            picture = self.preview_data
+            scale = min(1, max(1, width-32)/picture.width, max(1, height-32)/picture.height)
+            if scale < 1:
+                size = max(1, round(picture.width*scale)), max(1, round(picture.height*scale))
+                picture = picture.resize(size, Image.Resampling.NEAREST if self.moving else RESAMPLE)
             self.preview_photo = ImageTk.PhotoImage(picture, master=self.root)
             self.canvas.create_image(x, y, image=self.preview_photo, tags="picture")
             self.canvas.create_image(x, y, image=self.expand_icon, tags="expand")
@@ -2183,14 +2297,22 @@ class ConverterApp:
                 else:
                     self.photo_size.set(f"{path.suffix} · {size[0]} × {size[1]} пикс.")
                 self.draw_preview(reveal=True)
+        # Win32 вызывает обработчик команд изнутри Tk. Обращаться к Tk
+        # безопасно только после возврата в основной цикл событий.
+        if self.window_job:
+            self.window_command(self.window_job)
         viewer = self.viewer
-        if viewer and viewer.job and viewer.job.done() and not viewer._transition and not viewer.closing:
-            viewer.sharpen()
+        if viewer and not viewer._transition and not viewer.closing:
+            if viewer.job and viewer.job.done():
+                viewer.sharpen()
+            if viewer.detail and viewer.detail.done():
+                detail, viewer.detail = viewer.detail, None
+                viewer.show_tiles(detail.result())
         self.advance_batch()
         if self.closing and self.batch is None:
             self.fade_out()
             return
-        self.poll_id = self.root.after(65, self.poll)
+        self.poll_id = self.root.after(32, self.poll)
 
     def create_dialog(self, title: str) -> tk.Toplevel:
         dialog = tk.Toplevel(self.root)
