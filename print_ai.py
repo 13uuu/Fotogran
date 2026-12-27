@@ -18,6 +18,11 @@ FILTERS = [
 ]
 
 
+def auto_increase(size):
+    """Добавляем около 1000 пикселей по длинной стороне, бережно к небольшим снимкам."""
+    return min(50, max(5, round(100_000 / max(size))))
+
+
 def print_size(size, percent):
     if not 0 <= percent <= 50:
         raise ValueError("Увеличение для печати должно быть от 0 до 50 %")
@@ -28,7 +33,7 @@ def features(gray):
     return Image.merge("RGB", tuple(gray.filter(kernel) for kernel in FILTERS))
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=4)
 def _model(percent):
     # Предсказания регрессора упакованы с шагом 1/16 уровня яркости.
     # Интерполяцию между узлами выполняет Pillow в нативном коде.

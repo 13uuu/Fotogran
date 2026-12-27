@@ -161,6 +161,23 @@ def installed_directory() -> Path | None:
     return None
 
 
+def take_mia_welcome(version: str) -> bool:
+    """Установщик ставит метку при каждой установке 2.1.5, включая повторную."""
+    if sys.platform != "win32":
+        return False
+    import winreg
+
+    try:
+        access = winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_KEY, 0, access) as key:
+            if winreg.QueryValueEx(key, "MiaWelcome")[0] != version:
+                return False
+            winreg.DeleteValue(key, "MiaWelcome")
+            return True
+    except OSError:
+        return False
+
+
 def register_running_installation() -> None:
     if installed_directory() is None:
         return

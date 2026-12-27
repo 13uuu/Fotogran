@@ -169,7 +169,7 @@ def scan_folder(
 
 
 def preview_image(
-    path: Path, bounds: tuple[int, int] = (1400, 1000)
+    path: Path, bounds: tuple[int, int] = (1400, 1000), auto: bool = False
 ) -> tuple[Image.Image, tuple[int, int]]:
     with Image.open(path) as original:
         orientation = original.getexif().get(274)
@@ -180,6 +180,8 @@ def preview_image(
         ImageOps.exif_transpose(original, in_place=True)
         original.thumbnail(bounds, RESAMPLE)
         pixels, _ = prepare_pixels(original, keep_alpha=True)
+        if auto:
+            pixels = print_ai.enhance(pixels, print_ai.auto_increase(size))
         return pixels, size
 
 
@@ -287,11 +289,11 @@ def existing_outputs(
 
 
 def convert_image(
-    source: Path, relative: Path, output: Path, target: str, increase: int = 0, progress=None,
+    source: Path, relative: Path, output: Path, target: str, auto: bool = False, progress=None,
 ) -> Path | None:
     encoder, extensions, defaults = FORMATS[target]
     with Image.open(source) as image:
-        if not increase and image.format == encoder and source.suffix.lower() in extensions:
+        if not auto and image.format == encoder and source.suffix.lower() in extensions:
             image.load()
             return None
 
@@ -300,8 +302,8 @@ def convert_image(
         directory = name.parent
         pixels, icc = prepare_pixels(image, keep_alpha=target in {"PNG", "WebP", "HEIC"})
         options = defaults.copy()
-        if increase:
-            pixels = print_ai.enhance(pixels, increase, progress)
+        if auto:
+            pixels = print_ai.enhance(pixels, print_ai.auto_increase(pixels.size), progress)
             if target == "JPEG":
                 # Сохраняем цветовую детализацию при повторном кодировании.
                 options.update(quality=95, subsampling=0)
@@ -312,7 +314,7 @@ def convert_image(
                 options["icc_profile"] = icc
             if image.info.get("exif"):
                 options["exif"] = image.info["exif"]
-                if increase:
+                if auto:
                     exif = image.getexif()
                     for fields, tags in ((exif, (256, 257)), (exif.get_ifd(0x8769), (40962, 40963))):
                         for tag, n in zip(tags, pixels.size):
@@ -699,7 +701,7 @@ class Batch:
     output: Path
     format: str
     scan_errors: tuple[str, ...]
-    increase: int = 0
+    auto: bool = False
     started: float = field(default_factory=time.monotonic)
     workers: list[Future] = field(default_factory=list)
     stop: Event = field(default_factory=Event)
@@ -721,14 +723,14 @@ class Batch:
             with self.lock:
                 if self.stop.is_set() or self.next_index >= len(self.files):
                     return
-                if self.increase:
+                if self.auto:
                     self.detail_progress = 0.0
                 path = self.files[self.next_index]
                 self.next_index += 1
             try:
                 result = convert_image(
                     path, path.relative_to(self.base), self.output, self.format,
-                    self.increase, self.set_detail_progress,
+                    self.auto, self.set_detail_progress,
                 )
             except Exception as error:
                 with self.lock:
@@ -870,90 +872,76 @@ def recolor_surface(image, old, new):
     return Image.composite(image, neutral.convert("RGB"), mask)
 
 
-class PrintSlider(tk.Canvas):
-    """Процент увеличения каждой стороны, от 0 до 50 с шагом 5."""
+class AISwitch(tk.Canvas):
     def __init__(self, parent, app, family):
-        super().__init__(parent, width=1, height=60, highlightthickness=0,
+        super().__init__(parent, width=1, height=39, highlightthickness=0,
                          takefocus=True, cursor="hand2")
         self.app = app
-        self.value = 0
-        self.gradient_key = None
-        self.face = font.Font(root=app.root, family=family, size=11, weight="bold")
-        self.bind("<Configure>", self.draw)
-        self.bind("<Button-1>", self.point)
-        self.bind("<B1-Motion>", self.point)
-        self.bind("<FocusIn>", self.draw)
-        self.bind("<FocusOut>", self.draw)
-        for key in ("Left", "Right", "Down", "Up", "Home", "End", "space"):
-            self.bind(f"<{key}>", self.key)
+        self.enabled = False
+        self.position = 0.0
+        self.face = font.Font(root=app.root, family=family, size=12, weight="bold")
+        for event in ("<Configure>", "<FocusIn>", "<FocusOut>"):
+            self.bind(event, self.draw)
+        for event in ("<Button-1>", "<space>", "<Return>", "<Left>", "<Right>"):
+            self.bind(event, self.toggle)
 
-    def set(self, percent):
-        if self.app.batch is not None or self.app.sheet:
-            return
-        value = min(50, max(0, round(percent/5)*5))
-        if self.value != value:
-            self.value = value
-            self.draw()
-            self.app.update_dimensions()
-
-    def point(self, event):
+    def toggle(self, event):
         self.focus_set()
-        if event.type == tk.EventType.ButtonPress and event.y < 29:
-            self.set(0 if self.value else 25)
-            return
-        self.set((event.x-11)*50/max(1, self.winfo_width()-22))
-
-    def key(self, event):
-        values = {"Home": 0, "End": 50, "space": 0 if self.value else 25}
-        step = 5 if event.keysym in ("Right", "Up") else -5
-        self.set(values.get(event.keysym, self.value+step))
+        value = {"Left": False, "Right": True}.get(event.keysym, not self.enabled)
+        self.set(value)
         return "break"
+
+    def set(self, enabled, *, welcome=False):
+        app = self.app
+        if self.enabled == enabled or app.batch or app.sheet or app.cover or app.viewer or app.closing:
+            return
+        self.enabled = enabled
+        start = self.position
+
+        def slide(t):
+            self.position = start + (int(enabled)-start)*t
+            self.draw()
+
+        def apply():
+            if app.closing:
+                return
+            if enabled and not welcome and not (app.sheet or app.batch or app.viewer or app.cover or app.menu):
+                MiaProgress(app, preview=True)
+            if app.preview_path:
+                app.update_preview()
+
+        transition(self, 0.16, slide, apply)
 
     def draw(self, event=None):
         p = self.app.palette
         self.configure(background=p["card"])
         w = self.winfo_width()
-        if w < 60:
+        if w < 100:
             return
         self.delete("all")
         colors = (("#80dcff", "#b4a1ff", "#f7acdc") if self.app.dark
                   else ("#086c9a", "#6252cb", "#a33786"))
-        if self.gradient_key != (w, colors):
-            ramp = Image.linear_gradient("L").transpose(Image.Transpose.ROTATE_90).resize((w, 1))
-            self.gradient = ImageOps.colorize(ramp, colors[0], colors[2], mid=colors[1])
-            self.gradient_key = w, colors
-        gradient = self.gradient
-
-        def color(fraction):
-            return "#%02x%02x%02x" % gradient.getpixel((round((w-1)*fraction), 0))
-
-        for x, y, r, shade in [(10, 17, 8, colors[0]), (18, 10, 4, colors[1])]:
+        for x, y, r, color in [(11, 21, 9, colors[0]), (20, 13, 4, colors[1])]:
             self.create_polygon(x, y-r, x+r*.3, y-r*.3, x+r, y, x+r*.3, y+r*.3,
-                                x, y+r, x-r*.3, y+r*.3, x-r, y, x-r*.3, y-r*.3, fill=shade)
-        title = "ИИ для печати"
-        for i, char in enumerate(title):
-            self.create_text(26+self.face.measure(title[:i]), 16, anchor="w", text=char,
-                             font=self.face, fill=color(i/(len(title)-1)))
-        self.create_text(w-2, 16, anchor="e", text=f"+{self.value} %" if self.value else "Выкл.",
-                         fill=colors[2] if self.value else p["muted"], font=(self.face.actual("family"), 10))
-        # Сглаживаем только небольшую полосу. Положение бегунка и клики
-        # используют одни и те же крайние точки.
-        x = round(11+(w-22)*self.value/50)
-        track = Image.new("RGB", (w*3, 72), p["card"])
-        fill = gradient.resize(track.size)
-        mask = Image.new("L", track.size)
-        ImageDraw.Draw(mask).rounded_rectangle((24, 27, w*3-24, 45), 9, fill=255)
-        track.paste(Image.blend(track, fill, 0.40), mask=mask)
-        if self.value:
-            mask.paste(0, (3*x, 0, w*3, 72))
-            track.paste(fill, mask=mask)
-        draw = ImageDraw.Draw(track)
-        shade = color(self.value/50)
+                                x, y+r, x-r*.3, y+r*.3, x-r, y, x-r*.3, y-r*.3, fill=color)
+        for i in range(2):
+            self.create_text(30+i*self.face.measure("И"), 20, text="И", anchor="w",
+                             font=self.face, fill=colors[i+1])
+        tile = Image.new("RGB", (216, 120), p["card"])
+        draw = ImageDraw.Draw(tile)
         if self.focus_get() == self:
-            draw.ellipse((3*x-32, 4, 3*x+32, 68), outline=shade, width=3)
-        draw.ellipse((3*x-24, 12, 3*x+24, 60), fill="#ffffff", outline=shade, width=6)
-        self.track = ImageTk.PhotoImage(track.resize((w, 24), RESAMPLE), master=self)
-        self.create_image(0, 31, image=self.track, anchor="nw")
+            draw.rounded_rectangle((1, 1, 214, 118), 59, outline=p["accent_hover"], width=4)
+        off = "#494b5b" if self.app.dark else "#c2c6d3"
+        ramp = Image.linear_gradient("L").transpose(Image.Transpose.ROTATE_90).resize(tile.size)
+        track = ImageOps.colorize(ramp, "#5554e4", "#a168ee")
+        mask = Image.new("L", tile.size)
+        ImageDraw.Draw(mask).rounded_rectangle((12, 12, 203, 107), 48, fill=255)
+        tile.paste(Image.blend(Image.new("RGB", tile.size, off), track, self.position), mask=mask)
+        x = 22 + round(96*self.position)
+        draw.ellipse((x, 26, x+76, 102), fill="#77769d")
+        draw.ellipse((x, 22, x+76, 98), fill="white")
+        self.tile = ImageTk.PhotoImage(tile.resize((54, 30), RESAMPLE), master=self)
+        self.create_image(w-27, 20, image=self.tile)
 
 
 class FormatButton(ttk.Button):
@@ -1139,59 +1127,125 @@ class Sheet(tk.Frame):
             self.previous_focus.focus_set()
 
 
-class MiaProgress(Sheet):
-    """Ход улучшения внутри окна. Esc скрывает карточку, не прерывая запись."""
+class MiaWelcome(Sheet):
     def __init__(self, app):
         super().__init__(app, "")
-        self.art = tk.Canvas(self, width=300, height=160, background=app.palette["card"],
-                             highlightthickness=0)
-        self.art.pack()
-        if app.mia_icon is None:
-            try:
-                with Image.open(Path(__file__).with_name("assets") / "mia.png") as icon:
-                    icon.thumbnail((144, 144), RESAMPLE)
-                    app.mia_icon = ImageTk.PhotoImage(icon, master=app.root)
-            except OSError:
-                app.mia_icon = app.brand_icon
-        self.avatar = self.art.create_image(150, 80, image=app.mia_icon)
-        self.heading = ttk.Label(self, text="Мия улучшает фото", style="Heading.TLabel")
-        self.heading.pack()
-        self.caption = ttk.Label(self, text="Подготовка к печати…", style="Note.TLabel")
-        self.caption.pack(pady=(5, 0))
-        self.bar = tk.Canvas(self, width=270, height=8, bg=app.palette["card"], highlightthickness=0)
-        self.bar.pack(pady=(15, 20))
-        self.bar.create_line(4, 4, 266, 4, fill=app.palette["button"], width=6, capstyle="round")
-        self.line = self.bar.create_line(4, 4, 4, 4, fill=app.palette["accent_hover"],
-                                         width=6, capstyle="round")
-        actions = ttk.Frame(self, style="Card.TFrame")
-        actions.pack(pady=(0, 12))
-        hide = ttk.Button(actions, text="Скрыть", command=self.dismiss)
-        hide.pack(side="left", padx=(0, 8))
-        self.stop = ttk.Button(actions, text="Остановить", command=app.cancel)
-        self.stop.pack(side="left")
-        self.present(hide)
+        try:
+            with Image.open(Path(__file__).with_name("assets") / "welcome.png") as icon:
+                icon.thumbnail((172, 172), RESAMPLE)
+                self.portrait = ImageTk.PhotoImage(icon, master=self)
+        except OSError:
+            self.portrait = app.brand_icon
+        ttk.Label(self, image=self.portrait, style="Card.TLabel").pack(pady=(4, 2))
+        ttk.Label(self, text="Привет, я Мия!", style="Heading.TLabel").pack()
+        ttk.Label(
+            self, text="Попробуй новый режим «ИИ». Я подберу увеличение для каждого фото "
+                       "и мягко подчеркну детали перед печатью.",
+            style="Note.TLabel", justify="center", wraplength=304,
+        ).pack(pady=(8, 18))
+        self.start = ttk.Button(self, text="Поехали!", style="Primary.TButton",
+                                command=lambda: self.dismiss(True))
+        self.start.pack(ipadx=27, ipady=2, pady=(0, 14))
+        self.start.bind("<Return>", lambda event: self.start.invoke())
+        self.on_decision = lambda accepted: app.ai_switch.set(accepted, welcome=True)
+        self.present(self.start)
 
-    def refresh(self, report, batch):
+
+class MiaProgress(Sheet):
+    """Мия остаётся поверх окна до завершения фоновой задачи."""
+    def __init__(self, app, *, preview=False):
+        super().__init__(app, "")
+        self.preview = preview
+        self.art = tk.Canvas(self, width=300, height=164, background=app.palette["card"],
+                             highlightthickness=0, takefocus=True)
+        self.art.pack()
+        if not app.mia_frames:
+            try:
+                app.mia_frames = self.load_frames(app.root)
+            except OSError:
+                # Отсутствие картинки не должно блокировать конвертацию.
+                app.mia_frames = dict.fromkeys(range(-6, 7), app.brand_icon)
+        if "body" in app.mia_frames:
+            self.art.create_image(150, 104, image=app.mia_frames["body"])
+        self.avatar = self.art.create_image(141, 72, image=app.mia_frames[0])
+        self.dots = [self.art.create_oval(0, 0, 0, 0, outline="") for _ in range(3)]
+        self.started = time.monotonic()
+        title, note = "Мия улучшает фото", "Подготовка к печати…"
+        if preview:
+            if app.preview_path or app.scan_job:
+                title, note = "Мия готовит предпросмотр", "Подбираю увеличение и детализацию…"
+            else:
+                title, note = "ИИ включён", "Выбери фото или папку, и я помогу с печатью."
+        self.heading = ttk.Label(self, text=title, style="Heading.TLabel")
+        self.heading.pack()
+        self.caption = ttk.Label(self, text=note, style="Note.TLabel", justify="center", wraplength=320)
+        self.caption.pack(pady=(5, 20 if preview else 0))
+        if not preview:
+            self.bar = tk.Canvas(self, width=270, height=8, bg=app.palette["card"], highlightthickness=0)
+            self.bar.pack(pady=(15, 20))
+            self.bar.create_line(4, 4, 266, 4, fill=app.palette["button"], width=6, capstyle="round")
+            self.line = self.bar.create_line(4, 4, 4, 4, fill=app.palette["accent_hover"],
+                                             width=6, capstyle="round")
+            self.stop = ttk.Button(self, text="Остановить", command=app.cancel)
+            self.stop.pack(pady=(0, 12))
+        self.present(self.art)
+
+    @staticmethod
+    def load_frames(root):
+        # Левая часть спрайта вращается вокруг шеи, правая остаётся на месте.
+        with Image.open(Path(__file__).with_name("assets") / "mia.png") as icon:
+            w = icon.width // 2
+            head = icon.crop((0, 0, w, icon.height)).resize((144, 144), RESAMPLE)
+            body = icon.crop((w, 0, 2*w, icon.height)).resize((134, 134), RESAMPLE)
+        frames = {"body": ImageTk.PhotoImage(body, master=root)}
+        for angle in range(-6, 7):
+            rotated = head.rotate(angle, Image.Resampling.BICUBIC, center=(80, 108))
+            frames[angle] = ImageTk.PhotoImage(rotated, master=root)
+        return frames
+
+    def dismiss(self, accepted=False):
+        # Esc и системное закрытие не должны убирать карточку во время обработки.
+        return
+
+    def tick(self):
         if self.closing:
             return
+        app = self.app
+        elapsed = time.monotonic() - self.started
+        busy = (app.preview_job or app.scan_job) if self.preview else app.batch
+        if not busy and (elapsed >= 0.9 or (not self.preview and not app.last_report)):
+            super().dismiss()
+            return
+        angle = round(6*math.sin(3.2*elapsed))
+        self.art.itemconfigure(self.avatar, image=app.mia_frames[angle])
+        self.art.coords(self.avatar, 141, 72+1.6*math.sin(6.4*elapsed))
+        for i, dot in enumerate(self.dots):
+            wave = (1 + math.sin(5.5*elapsed - i*1.1))/2
+            x, y = 201+14*i, 33-4*wave
+            radius = 3+wave
+            self.art.coords(dot, x-radius, y-radius, x+radius, y+radius)
+            self.art.itemconfigure(dot, fill=app.palette["accent_hover" if wave > .5 else "muted"])
+
+    def refresh(self, report, batch):
         if not report.running:
-            self.dismiss()
+            self.stop.state(["disabled"])
+            self.bar.coords(self.line, 4, 4, 4+262*report.processed/report.total, 4)
+            self.heading.configure(text="Обработка завершена" if not report.stopped else "Остановлено")
+            self.caption.configure(text=f"Сохранено {report.converted}   ·   Ошибок {len(report.errors)}")
             return
         if report.stopped and not self.stop.instate(["disabled"]):
             self.stop.state(["disabled"])
             self.heading.configure(text="Завершаю текущее фото…")
         number = min(report.processed+1, report.total)
         fraction = batch.detail_progress
-        stage = "Сохранение" if fraction == 1 else f"Для печати +{batch.increase} %"
+        stage = "Сохранение" if fraction == 1 else "Улучшение деталей"
         caption = f"Фото {number} из {report.total}     ·     {stage}"
         if self.caption["text"] != caption:
             self.caption.configure(text=caption)
-        now = time.monotonic()
-        self.art.coords(self.avatar, 150, 80+3*math.sin(3*now))
         if report.processed or fraction:
             left, right = 0, min(1, (report.processed+fraction)/report.total)
         else:
-            left = 0.37*(1-math.cos(4*now))
+            left = 0.37*(1-math.cos(4*time.monotonic()))
             right = left+0.26
         self.bar.coords(self.line, 4+262*left, 4, 4+262*right, 4)
 
@@ -1329,8 +1383,9 @@ class PhotoViewer(tk.Canvas):
         self.detail = None
         self.preview = self.image = app.preview_data
         self.job = None
-        if self.preview.size != app.original_size:
-            self.job = app.aux.submit(preview_image, app.preview_path, (6000, 6000))
+        if app.original_size[0] > 1400 or app.original_size[1] > 1000:
+            limit = 4000 if app.ai_switch.enabled else 6000
+            self.job = app.aux.submit(preview_image, app.preview_path, (limit, limit), app.ai_switch.enabled)
         self.zoom = self.target = 1.0
         self.closing = False
         self.drag_origin = None
@@ -1614,6 +1669,7 @@ class ConverterApp:
         self.index = 0
         self.aux = ThreadPoolExecutor(2, thread_name_prefix="photo-ui")
         self.install_directory = fotogran_updates.installed_directory() if fotogran_updates else None
+        self.welcome_pending = False
         self.startup_update: SimpleQueue[fotogran_updates.Release | None] | None = None
         self.scan_stop = Event()
         self.scan_job: Future | None = None
@@ -1633,7 +1689,7 @@ class ConverterApp:
         self.from_format = tk.StringVar(value=AUTO)
         self.to_format = tk.StringVar(value="JPEG")
         self.source_text = tk.StringVar(value="Файл или папка не выбраны")
-        self.output_text = tk.StringVar(value="Папка «Конвертация» рядом с исходниками")
+        self.output_text = tk.StringVar(value="Папка «Конвертация» рядом\nс исходниками")
         self.status = tk.StringVar(value="Выберите фотографии для конвертации")
         self.summary = tk.StringVar()
         self.preview_position = tk.StringVar(value="0 из 0")
@@ -1641,7 +1697,7 @@ class ConverterApp:
         self.photo_size = tk.StringVar()
 
         self.viewer = None
-        self.mia_icon = None
+        self.mia_frames = {}
         self.minimize_requested = False
         self.menu = None
         self.sheet = None
@@ -1696,9 +1752,14 @@ class ConverterApp:
         main.columnconfigure(1, weight=1)
         main.rowconfigure(0, weight=1)
 
+        self.path_font = font.Font(root=root, family=family, size=10)
         controls = ttk.Frame(main, style="Panel.TFrame", padding=(17, 15))
         controls.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
         controls.columnconfigure(0, weight=1, minsize=254)
+        # Резервируем место для двух строк при любом выбранном файле.
+        path_height = 2*self.path_font.metrics("linespace") + 2
+        controls.rowconfigure(2, minsize=path_height+17)
+        controls.rowconfigure(11, minsize=path_height+7)
         ttk.Label(controls, text="Источник", style="Heading.TLabel").grid(sticky="w")
         buttons = ttk.Frame(controls, style="Card.TFrame")
         buttons.grid(row=1, column=0, sticky="ew", pady=(8, 0))
@@ -1709,7 +1770,7 @@ class ConverterApp:
         self.folder_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
         ttk.Label(
             controls, textvariable=self.source_text, style="Note.TLabel",
-            width=1, wraplength=250, justify="left",
+            width=1, justify="left", font=self.path_font,
         ).grid(row=2, column=0, sticky="ew", pady=(7, 10))
         ttk.Frame(controls, height=1, style="Line.TFrame").grid(row=3, column=0, sticky="ew")
 
@@ -1729,8 +1790,8 @@ class ConverterApp:
         self.to_box.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=(4, 0))
         ttk.Frame(controls, height=1, style="Line.TFrame").grid(row=6, column=0, sticky="ew")
 
-        self.print_slider = PrintSlider(controls, self, family)
-        self.print_slider.grid(row=7, column=0, sticky="ew", pady=(2, 3))
+        self.ai_switch = AISwitch(controls, self, family)
+        self.ai_switch.grid(row=7, column=0, sticky="ew", pady=(2, 3))
         ttk.Frame(controls, height=1, style="Line.TFrame").grid(row=8, column=0, sticky="ew")
 
         ttk.Label(controls, text="Сохранение", style="Heading.TLabel").grid(
@@ -1745,7 +1806,7 @@ class ConverterApp:
         self.default_button.grid(row=0, column=1, sticky="e")
         ttk.Label(
             controls, textvariable=self.output_text, style="Note.TLabel",
-            width=1, wraplength=250, justify="left",
+            width=1, justify="left", font=self.path_font,
         ).grid(row=11, column=0, sticky="ew", pady=(7, 0))
         self.open_button = ttk.Button(
             controls, text="Открыть папку", command=self.open_results, state="disabled"
@@ -1903,6 +1964,7 @@ class ConverterApp:
         y = top + (available_h-h)//2
         root.geometry(f"{w}x{h}+{x}+{y}")
         self.refresh_caption()
+        self.welcome_pending = self.install_directory is not None
 
     def minimize(self):
         self.minimize_requested = False
@@ -2055,7 +2117,7 @@ class ConverterApp:
             bordercolor=p["button"], lightcolor=p["accent"], darkcolor=p["accent"], thickness=7,
         )
         self.rounded_controls()
-        self.print_slider.draw()
+        self.ai_switch.draw()
         self.canvas.configure(background=p["card"])
         self.progress.configure(background=p["card"])
         self.animate()
@@ -2089,12 +2151,32 @@ class ConverterApp:
             return Path.home()
         return self.source if self.source_is_folder else self.source.parent
 
+    def panel_path(self, path):
+        # Две строки максимум даже для длинных имён без пробелов.
+        text = str(path).replace("\n", " ").replace("\r", " ")
+        if self.path_font.measure(text) <= 248:
+            return text
+        parent, name = os.path.split(text)
+
+        def fit(line):
+            if self.path_font.measure(line) <= 248:
+                return line
+            for n in range(min(32, len(line)//2), 0, -1):
+                compact = line[:n] + "…" + line[-n:]
+                if self.path_font.measure(compact) <= 248:
+                    return compact
+            return "…"
+
+        return "\n".join(fit(part) for part in (parent, name) if part)
+
     def choose_source(self, source: Path, is_folder: bool) -> None:
         self.source = source
         self.source_is_folder = is_folder
-        self.source_text.set(short_path(source))
+        self.source_text.set(self.panel_path(source))
         self.from_format.set(AUTO if is_folder else EXTENSION_FORMAT.get(source.suffix.lower(), AUTO))
         self.update_output()
+        if self.ai_switch.enabled and (self.scan_job or self.preview_job) and not self.sheet:
+            MiaProgress(self, preview=True)
 
     def pick_output(self) -> None:
         output = self.output_folder()
@@ -2135,7 +2217,7 @@ class ConverterApp:
         self.result_folder = None
         self.open_button.configure(state="disabled")
         output = self.output_folder()
-        self.output_text.set(short_path(output) if output else "Папка «Конвертация» рядом с исходниками")
+        self.output_text.set(self.panel_path(output) if output else "Папка «Конвертация» рядом\nс исходниками")
         self.scan_errors.clear()
         if self.source_is_folder:
             self.all_files = []
@@ -2173,8 +2255,8 @@ class ConverterApp:
             return
         w, h = self.original_size
         text = f"{self.preview_path.suffix} · {w} × {h}"
-        if self.print_slider.value:
-            ow, oh = print_ai.print_size(self.original_size, self.print_slider.value)
+        if self.ai_switch.enabled:
+            ow, oh = print_ai.print_size(self.original_size, print_ai.auto_increase(self.original_size))
             text += f"  →  {ow} × {oh}"
         self.photo_size.set(text + " пикс.")
 
@@ -2195,11 +2277,13 @@ class ConverterApp:
         else:
             self.preview_text = "Выберите файл или папку"
         # Отменяем устаревшие кадры и запускаем декодирование без ожидания опроса.
-        if self.preview_job is not None and self.preview_job[0] != self.preview_path:
+        if self.preview_job is not None:
             self.preview_job[1].cancel()
             self.preview_job = None
-        if self.preview_path is not None and self.preview_job is None:
-            self.preview_job = self.preview_path, self.aux.submit(preview_image, self.preview_path)
+        if self.preview_path is not None:
+            self.preview_job = self.preview_path, self.aux.submit(
+                preview_image, self.preview_path, auto=self.ai_switch.enabled,
+            )
         self.draw_preview()
 
     def move_preview(self, step: int) -> None:
@@ -2312,8 +2396,8 @@ class ConverterApp:
         for box in (self.from_box, self.to_box):
             box.configure(state="disabled" if busy else "normal")
         self.start_button.configure(state="normal" if self.files and not busy else "disabled")
-        self.print_slider.configure(state="disabled" if self.batch else "normal",
-                                    cursor="arrow" if self.batch else "hand2")
+        self.ai_switch.configure(state="disabled" if self.batch else "normal",
+                                 cursor="arrow" if self.batch else "hand2")
         can_cancel = self.batch is not None and not self.batch.stop.is_set()
         self.cancel_button.configure(state="normal" if can_cancel else "disabled")
         self.prev_button.configure(state="normal" if self.index > 0 else "disabled")
@@ -2323,7 +2407,7 @@ class ConverterApp:
         self.details_button.configure(state="normal" if has_details else "disabled")
 
     def start(self) -> None:
-        if self.closing or self.batch is not None or self.scan_job is not None or not self.files:
+        if self.closing or self.sheet or self.batch is not None or self.scan_job is not None or not self.files:
             return
         assert self.source is not None
         output = self.output_folder()
@@ -2331,7 +2415,9 @@ class ConverterApp:
         base = self.source if self.source_is_folder else self.source.parent
         files = tuple(self.files)
         target = self.to_format.get()
-        self.batch = Batch(files, base, output, target, tuple(self.scan_errors), self.print_slider.value)
+        self.batch = Batch(files, base, output, target, tuple(self.scan_errors), self.ai_switch.enabled)
+        if self.batch.auto:
+            MiaProgress(self)
         self.check_job = self.aux.submit(
             existing_outputs, files, base, output, FORMATS[target][1], self.batch.stop
         )
@@ -2362,6 +2448,10 @@ class ConverterApp:
             self.update_controls()
             return
         if duplicates:
+            # До согласия на создание копий обработка не начинается.
+            if isinstance(self.sheet, MiaProgress):
+                self.sheet.layer.destroy()
+                self.root.update_idletasks()
             examples = [short_path(path.relative_to(batch.output), 86) for path in duplicates[:3]]
             if len(duplicates) > len(examples):
                 examples.append(f"… и ещё {len(duplicates) - len(examples)}")
@@ -2383,11 +2473,11 @@ class ConverterApp:
             self.update_controls()
             return
         # На больших фото удерживаем в памяти только одно увеличение.
-        if batch.increase:
+        if batch.auto and not self.sheet:
             self.root.update_idletasks()
             MiaProgress(self)
         batch.started = time.monotonic()
-        count_workers = 1 if batch.increase else min(WORKERS, len(batch.files))
+        count_workers = 1 if batch.auto else min(WORKERS, len(batch.files))
         self.pool = ThreadPoolExecutor(count_workers, thread_name_prefix="photo-convert")
         batch.workers = [self.pool.submit(batch.run_worker) for _ in range(count_workers)]
         self.update_controls()
@@ -2399,8 +2489,9 @@ class ConverterApp:
             self.update_controls()
 
     def advance_batch(self) -> None:
-        if self.check_job is not None and self.check_job.done() and not (self.sheet or self.cover or self.viewer):
-            self.finish_check()
+        if self.check_job is not None and self.check_job.done():
+            if isinstance(self.sheet, MiaProgress) or not (self.sheet or self.cover or self.viewer):
+                self.finish_check()
         batch = self.batch
         pool = self.pool
         if batch is None or pool is None:
@@ -2423,7 +2514,7 @@ class ConverterApp:
         self.refresh_details(report)
         if report.running:
             if not report.stopped:
-                action = "Улучшение для печати" if batch.increase else "Конвертация"
+                action = "Улучшение для печати" if batch.auto else "Конвертация"
                 status = f"{action} · {processed} из {total} · {report.speed:.1f} файла/с"
                 if status != self.status.get():
                     self.status.set(status)
@@ -2442,6 +2533,13 @@ class ConverterApp:
         self.update_controls()
 
     def poll(self) -> None:
+        # Снимаем фон после появления окна, когда Windows уже отрисовала содержимое.
+        if (self.welcome_pending and self.root.attributes("-alpha") == 1
+                and not (self.sheet or self.viewer or self.cover or self.menu or self.closing or self.batch)):
+            self.welcome_pending = False
+            if fotogran_updates.take_mia_welcome(APP_VERSION):
+                MiaWelcome(self)
+
         if self.startup_update is not None and not self.startup_update.empty():
             release = self.startup_update.get_nowait()
             self.startup_update = None
@@ -2486,6 +2584,8 @@ class ConverterApp:
                 detail, viewer.detail = viewer.detail, None
                 viewer.show_tiles(detail.result())
         self.advance_batch()
+        if isinstance(self.sheet, MiaProgress):
+            self.sheet.tick()
         if self.closing and self.batch is None:
             self.fade_out()
             return
@@ -2593,7 +2693,7 @@ class ConverterApp:
         self.scan_stop.set()
         self.aux.shutdown(wait=False, cancel_futures=True)
         self.root.after_cancel(self.poll_id)
-        for widget in (self.root, self.cover, self.menu, self.viewer):
+        for widget in (self.root, self.cover, self.menu, self.viewer, self.ai_switch):
             if getattr(widget, "_transition", None):
                 widget.after_cancel(widget._transition)
         if self.motion_id is not None:

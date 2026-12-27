@@ -81,9 +81,10 @@ def build(work: Path, sevenzip: str) -> None:
     assets = runtime / "assets"
     assets.mkdir()
     shutil.copyfile(ROOT / "assets" / "print.lut", assets / "print.lut")
-    with Image.open(ROOT / "assets" / "mia.png") as icon:
-        icon.thumbnail((144, 144), Image.Resampling.LANCZOS)
-        icon.save(assets / "mia.png")
+    for name, size in (("mia.png", (600, 300)), ("welcome.png", (192, 192))):
+        with Image.open(ROOT / "assets" / name) as icon:
+            icon.thumbnail(size, Image.Resampling.LANCZOS)
+            icon.save(assets / name)
     shutil.copyfile(HERE / "start.py", runtime / "start.py")
     for image in ["modern-header.bmp", "modern-wizard.bmp"]:
         shutil.copyfile(work / "original" / "$PLUGINSDIR" / image, work / image)

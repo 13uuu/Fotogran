@@ -16,6 +16,24 @@ class PrintTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
 
+    def test_auto_uses_original_dimensions_for_preview_and_each_output(self):
+        sizes = [(80, 40), (40, 4000), (8000, 40)]
+        paths = []
+        for i, size in enumerate(sizes):
+            path = self.folder / f"{i}.png"
+            Image.new("RGB", size).save(path)
+            paths.append(path)
+        out = self.folder / "result"
+        job = pc.Batch(tuple(paths), self.folder, out, "PNG", (), auto=True)
+        job.run_worker()
+        self.assertEqual(job.errors, [])
+        for path, size in zip(paths, [(120, 60), (50, 5000), (8960, 45)]):
+            with Image.open(out / path.name) as result:
+                self.assertEqual(result.size, size)
+        preview, original = pc.preview_image(paths[1], (100, 100), auto=True)
+        self.assertEqual(original, sizes[1])
+        self.assertEqual(preview.height, 125)
+
     def test_sizes_and_off(self):
         self.assertEqual(print_ai.print_size((4000, 3000), 25), (5000, 3750))
         self.assertEqual(print_ai.print_size((451, 300), 50), (677, 450))
@@ -57,11 +75,11 @@ class PrintTests(unittest.TestCase):
         exif[0x8769] = {40962: 80, 40963: 40}
         Image.new("RGB", (80, 40), "teal").save(path, exif=exif, dpi=(300, 300))
         original = path.read_bytes()
-        new = pc.convert_image(path, Path(path.name), self.folder, "JPEG", 25)
+        new = pc.convert_image(path, Path(path.name), self.folder, "JPEG", auto=True)
         self.assertEqual(path.read_bytes(), original)
         self.assertEqual(new.name, "Портрет (2).jpg")
         with Image.open(new) as result:
-            self.assertEqual(result.size, (50, 100))
+            self.assertEqual(result.size, (60, 120))
             self.assertEqual(result.info["dpi"], (300, 300))
             tags = result.getexif()
             self.assertNotIn(274, tags)
@@ -74,9 +92,9 @@ class PrintTests(unittest.TestCase):
         Image.new("RGBA", (80, 40), (160, 55, 60, 74)).save(src)
         for fmt in pc.SAVE_FORMATS:
             with self.subTest(fmt=fmt):
-                new = pc.convert_image(src, Path(src.name), self.folder / "out", fmt, 25)
+                new = pc.convert_image(src, Path(src.name), self.folder / "out", fmt, auto=True)
                 with Image.open(new) as image:
-                    self.assertEqual(image.size, (100, 50))
+                    self.assertEqual(image.size, (120, 60))
                     if fmt in {"PNG", "HEIC", "WebP"}:
                         self.assertAlmostEqual(image.getpixel((4, 4))[3], 74, delta=3)
 
@@ -84,7 +102,7 @@ class PrintTests(unittest.TestCase):
         src = self.folder / "фото.png"
         Image.new("RGB", (20, 20)).save(src)
         out = self.folder / "out"
-        job = pc.Batch((src,), self.folder, out, "JPEG", (), increase=25)
+        job = pc.Batch((src,), self.folder, out, "JPEG", (), auto=True)
         with patch.object(print_ai, "_model", side_effect=OSError("model missing")):
             job.run_worker()
         self.assertIn("model missing", job.errors[0])

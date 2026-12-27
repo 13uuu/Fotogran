@@ -167,29 +167,101 @@ class InterfaceTests(unittest.TestCase):
         self.wait_for(lambda: self.root.winfo_viewable() and self.root.attributes("-alpha") == 1)
         self.root.update()
 
-    def test_print_slider_mouse_keyboard_and_dimensions(self):
+    def test_long_paths_keep_controls_inside_card(self):
         self.show_app()
         app = self.app
-        slider = app.print_slider
-        self.assertEqual(slider.value, 0)
-        self.assertNotIn("→", app.photo_size.get())
-        slider.event_generate("<Button-1>", x=slider.winfo_width()//2, y=42)
-        self.assertEqual(slider.value, 25)
-        self.assertIn("30 × 40  →  38 × 50", app.photo_size.get())
-        slider.focus_force()
+        card = app.start_button.master.master
+        initial_y = app.start_button.winfo_rooty()
+        app.explicit_output = self.folder / ("Ш"*65 + " Конвертация")
+        app.choose_source(self.folder / ("W"*64 + ".jpg"), False)
         self.root.update()
-        for key, value in (("Right", 30), ("End", 50), ("Home", 0), ("space", 25)):
-            slider.event_generate(f"<{key}>")
-            self.assertEqual(slider.value, value)
+        for value in (app.output_text.get(), app.source_text.get()):
+            self.assertLessEqual(len(value.splitlines()), 2)
+            for line in value.splitlines():
+                self.assertLessEqual(app.path_font.measure(line), 248)
+        self.assertTrue(app.source_text.get().endswith(".jpg"))
+        self.assertEqual(initial_y, app.start_button.winfo_rooty())
+        bottom = card.winfo_rooty() + card.winfo_height()
+        for button in (app.start_button, app.cancel_button):
+            self.assertGreaterEqual(bottom-button.winfo_rooty()-button.winfo_height(), 12)
+
+    def test_ai_switch_previews_without_saving(self):
+        self.show_app()
+        app = self.app
+        switch = app.ai_switch
+        self.assertFalse(switch.enabled)
+        self.assertNotIn("→", app.photo_size.get())
+        switch.event_generate("<Button-1>", x=200, y=18)
+        self.wait_for(lambda: isinstance(app.sheet, pc.MiaProgress))
+        app.escape(None)
+        self.assertFalse(app.sheet.closing)
+        self.wait_for(lambda: not app.sheet)
+        self.assertEqual(app.preview_data.size, (45, 60))
+        self.assertIn("30 × 40  →  45 × 60", app.photo_size.get())
+        self.assertFalse(app.output_folder().exists())
         app.toggle_theme()
         self.wait_for(lambda: not app.cover)
-        self.assertEqual(slider.value, 25)
-        self.assertEqual(slider["background"], pc.LIGHT["card"])
+        self.assertTrue(switch.enabled)
+        self.assertEqual(switch["background"], pc.LIGHT["card"])
+        switch.focus_force()
+        self.root.update()
+        switch.event_generate("<space>")
+        self.wait_for(lambda: not switch.enabled and app.preview_data and app.preview_data.size == (30, 40))
+        self.assertNotIn("→", app.photo_size.get())
 
-    def test_mia_can_hide_during_work(self):
+    def test_welcome_enables_auto_without_starting_a_batch(self):
+        app = self.app
+        app.install_directory = self.folder
+        with patch.object(pc.fotogran_updates, "take_mia_welcome", return_value=True) as take:
+            self.show_app()
+            self.wait_for(lambda: app.sheet)
+            take.assert_called_once_with(pc.APP_VERSION)
+        self.assertIsInstance(app.sheet, pc.MiaWelcome)
+        self.assertEqual(app.sheet.start["text"], "Поехали!")
+        app.sheet.start.invoke()
+        self.wait_for(lambda: not app.sheet and app.ai_switch.enabled and app.preview_data
+                      and app.preview_data.size == (45, 60))
+        self.assertIsNone(app.batch)
+        self.assertFalse(app.output_folder().exists())
+
+    def test_enable_before_selection_and_handle_failed_preview(self):
         self.show_app()
         app = self.app
-        app.print_slider.set(25)
+        app.files.clear()
+        app.update_preview()
+        app.ai_switch.set(True)
+        self.wait_for(lambda: isinstance(app.sheet, pc.MiaProgress))
+        self.wait_for(lambda: not app.sheet)
+        app.choose_source(self.folder / "missing.jpg", False)
+        self.assertIsInstance(app.sheet, pc.MiaProgress)
+        self.wait_for(lambda: not app.sheet)
+        self.assertIn("Не удалось", app.preview_text)
+        self.assertIsNone(self.root.grab_current())
+
+    def test_ai_waits_for_duplicate_confirmation_and_shows_mia_again(self):
+        self.show_app()
+        app = self.app
+        app.ai_switch.set(True, welcome=True)
+        self.wait_for(lambda: app.preview_data and app.preview_data.size == (45, 60))
+        app.output_folder().mkdir()
+        path = app.output_folder() / "тест.jpg"
+        path.write_bytes(b"existing photo")
+        app.start()
+        self.assertIsInstance(app.sheet, pc.MiaProgress)
+        self.wait_for(lambda: app.sheet and not isinstance(app.sheet, pc.MiaProgress))
+        self.assertIsNone(app.pool)
+        app.sheet.dismiss(True)
+        self.wait_for(lambda: isinstance(app.sheet, pc.MiaProgress))
+        self.wait_for(lambda: not app.sheet and not app.batch)
+        self.assertEqual(path.read_bytes(), b"existing photo")
+        self.assertTrue(path.with_name("тест (2).jpg").is_file())
+        self.assertIsNone(self.root.grab_current())
+
+    def test_mia_stays_until_conversion_finishes(self):
+        self.show_app()
+        app = self.app
+        app.ai_switch.set(True, welcome=True)
+        self.wait_for(lambda: app.preview_data and app.preview_data.size == (45, 60))
         app.to_format.set("PNG")
         started, finish = Event(), Event()
         enhance = pc.print_ai.enhance
@@ -205,23 +277,28 @@ class InterfaceTests(unittest.TestCase):
                 self.wait_for(started.is_set)
                 self.assertIsInstance(app.sheet, pc.MiaProgress)
                 self.assertIs(app.sheet.winfo_toplevel(), self.root)
-                self.assertIsNotNone(app.mia_icon)
-                app.print_slider.set(50)
-                self.assertEqual(app.print_slider.value, 25)
+                sheet = app.sheet
+                before = sheet.art.itemcget(sheet.avatar, "image")
+                self.wait_for(lambda: sheet.art.itemcget(sheet.avatar, "image") != before)
+                app.ai_switch.set(False)
+                self.assertTrue(app.ai_switch.enabled)
                 app.escape(None)
-                self.wait_for(lambda: app.sheet is None)
+                app.close()
+                self.assertFalse(sheet.closing)
+                self.assertIs(self.root.grab_current(), sheet.layer)
                 self.assertFalse(app.batch.stop.is_set())
             finally:
                 finish.set()
-            self.wait_for(lambda: app.batch is None)
+            self.wait_for(lambda: app.batch is None and app.sheet is None)
         with pc.Image.open(app.output_folder() / self.source.name) as result:
-            self.assertEqual(result.size, (38, 50))
+            self.assertEqual(result.size, (45, 60))
         self.assertEqual(app.last_report.converted, 1)
 
     def test_mia_cancellation_and_clean_return(self):
         self.show_app()
         app = self.app
-        app.print_slider.set(50)
+        app.ai_switch.set(True, welcome=True)
+        self.wait_for(lambda: app.preview_data and app.preview_data.size == (45, 60))
         app.files = [self.source, self.source]
         entered, finish = Event(), Event()
         enhance = pc.print_ai.enhance
@@ -243,7 +320,7 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(app.last_report.converted, 1)
         self.assertTrue(app.last_report.stopped)
         self.assertIsNone(self.root.grab_current())
-        self.assertEqual(str(app.print_slider["state"]), "normal")
+        self.assertEqual(str(app.ai_switch["state"]), "normal")
 
     def test_fullscreen_does_not_resize_or_capture_converter(self):
         self.show_app()
