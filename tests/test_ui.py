@@ -7,6 +7,8 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
+from PIL import ImageChops
+
 import photo_converter as pc
 
 
@@ -274,6 +276,34 @@ class InterfaceTests(unittest.TestCase):
         self.wait_for(lambda: self.root.winfo_viewable() and self.root.attributes("-alpha") == 1)
         self.root.update()
 
+    def test_theme_uses_real_frames_and_keeps_preview(self):
+        self.show_app()
+        app = self.app
+        preview = app.preview_photo
+        size = self.root.winfo_width(), self.root.winfo_height()
+        before = pc.Image.new("RGB", size, "#131526")
+        after = pc.Image.new("RGB", size, "#f5eee4")
+        button = app.theme_button
+        x = button.winfo_rootx() - self.root.winfo_rootx() + button.winfo_width()//2
+        y = button.winfo_rooty() - self.root.winfo_rooty() + button.winfo_height()//2
+        with patch.object(pc, "window_image", side_effect=[before, after]):
+            app.toggle_theme()
+            self.assertIsNotNone(app.cover)
+            app.toggle_theme()  # Повторный клик во время волны.
+            self.assertFalse(app.dark)
+            self.wait_for(lambda: not app.cover)
+        self.assertIs(app.preview_photo, preview)
+        self.assertEqual(button.winfo_rootx() - self.root.winfo_rootx() + button.winfo_width()//2, x)
+        self.assertIsNone(self.root.grab_current())
+        mask = pc.wave_mask(size, x, y, 0.5)
+        self.assertEqual(mask.getpixel((x, y)), 255)
+        self.assertEqual(mask.getpixel((0, size[1]-1)), 0)
+        with patch.object(pc, "window_image", side_effect=[after, None]):
+            app.toggle_theme()
+        self.assertIsNone(app.cover)
+        self.assertTrue(app.dark)
+        self.assertIs(app.preview_photo, preview)
+
     def test_long_paths_keep_controls_inside_card(self):
         self.show_app()
         app = self.app
@@ -349,7 +379,7 @@ class InterfaceTests(unittest.TestCase):
         start = art.frames.tell()
         first = pc.ImageTk.getimage(art.picture)
         self.wait_for(lambda: (art.frames.tell() - start) % art.frames.n_frames >= 4)
-        self.assertTrue(pc.ImageChops.difference(pc.ImageTk.getimage(art.picture), first).getbbox(alpha_only=False))
+        self.assertTrue(ImageChops.difference(pc.ImageTk.getimage(art.picture), first).getbbox(alpha_only=False))
         return art
 
     def test_sticker_loop_and_cleanup(self):
@@ -672,7 +702,14 @@ class InterfaceTests(unittest.TestCase):
         self.wait_for(lambda: bool(v.tiles))
         tiles = set(v.tiles.values())
         v.event_generate("<Button-1>", x=int(x), y=int(y))
-        v.event_generate("<B1-Motion>", x=int(x)+20, y=int(y)+10)
+        before = v.cx, v.cy
+        with patch.object(v, "draw_tiles", wraps=v.draw_tiles) as paint:
+            for i in range(1, 11):
+                v.event_generate("<B1-Motion>", x=int(x)+2*i, y=int(y)+i)
+            self.root.update_idletasks()
+            self.assertEqual(paint.call_count, 1)
+        self.assertAlmostEqual(v.cx, before[0]+20)
+        self.assertAlmostEqual(v.cy, before[1]+10)
         self.assertTrue(tiles.intersection(v.tiles.values()))
         v.scale_at(x, y, 100)
         self.assertEqual(v.target, 16)

@@ -1,6 +1,6 @@
-"""Обучение двух сетей на парах исходник / ухудшенная копия."""
+"""Обучение трёх сетей на парах исходник / ухудшенная копия."""
 from io import BytesIO
-import sys
+import argparse
 from pathlib import Path
 
 import numpy as np
@@ -36,7 +36,8 @@ def blurred_pair(high, i, rng):
     return soft.resize((high.width//2, high.height//2), Image.Resampling.LANCZOS), soft
 
 
-def samples(data, deblur):
+def samples(data, mode):
+    deblur = mode == "deblur"
     rng = np.random.default_rng(215)
     radius = 4 if deblur else 2
     side = 2*radius+1
@@ -52,12 +53,16 @@ def samples(data, deblur):
         else:
             with Image.open(data / f"{name}.png") as image:
                 source = image.convert("L")
-        for i in range(16 if deblur else 8):
+        for i in range({"print": 8, "deblur": 16, "jpeg": 12}[mode]):
             rotation = i % 8
             high = source if not rotation else source.transpose(rotation - 1)
             high = high.crop((i%2, i//2%2, high.width-2+i%2, high.height-2+i//2%2))
             if deblur:
                 low, base = blurred_pair(high, i, rng)
+            elif mode == "jpeg":
+                # Убираем следы квантования на снимках без размытия.
+                quality = (26, 40, 60, 75, 35, 55, 85, 68, 28, 48, 65, 80)[i]
+                low = base = compressed(high, quality)
             else:
                 # На мелких деталях восстанавливаем яркость в исходном разрешении.
                 blur = (0, 0.45, 0.8, 0.6, 0.75, 0.55, 0.85, 0.4)[i]
@@ -72,23 +77,30 @@ def samples(data, deblur):
             window = patches[y, x].reshape(-1, side*side).astype(np.float32)
             center = side*side//2
             target = blocks[y+radius, x+radius]
-            target = target.reshape(-1, 4)/24 if deblur else target/12
+            target = target.reshape(-1, 4)/24 if deblur else target/(10 if mode == "jpeg" else 12)
             yield (window - window[:, center:center+1])/48, target
 
 
-def train(data, deblur):
-    x, y = map(np.concatenate, zip(*samples(data, deblur)))
+def train(data, mode):
+    deblur = mode == "deblur"
+    x, y = map(np.concatenate, zip(*samples(data, mode)))
     net = MLPRegressor(hidden_layer_sizes=(64, 32) if deblur else (32, 16), batch_size=1024,
-                       max_iter=160 if deblur else 65,
+                       max_iter={"print": 65, "jpeg": 100, "deblur": 160}[mode],
                        learning_rate_init=0.003, tol=1e-6, random_state=215, verbose=True)
     net.fit(x, y)
     # Ровный участок должен давать строго нулевую поправку.
     net.intercepts_[-1] -= net.predict(np.zeros((1, x.shape[1]), np.float32))[0]
-    with open("assets/deblur.sr" if deblur else "assets/print.sr", "wb") as stream:
+    with open(f"assets/{mode}.sr", "wb") as stream:
         for weights, bias in zip(net.coefs_, net.intercepts_):
             weights.astype("<f4").tofile(stream)
             bias.astype("<f4").tofile(stream)
 
 
 if __name__ == "__main__":
-    train(Path(sys.argv[1]), deblur="--deblur" in sys.argv)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("data", type=Path)
+    modes = parser.add_mutually_exclusive_group()
+    for name in ("deblur", "jpeg"):
+        modes.add_argument(f"--{name}", dest="mode", action="store_const", const=name)
+    args = parser.parse_args()
+    train(args.data, args.mode or "print")

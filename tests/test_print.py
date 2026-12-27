@@ -176,15 +176,30 @@ class PrintTests(unittest.TestCase):
         self.assertEqual(print_ai.enhance(a).convert("RGBa").tobytes(),
                          print_ai.enhance(b).convert("RGBa").tobytes())
 
+    def test_compressed_jpeg_reduces_error_and_matches_saved_result(self):
+        reference = Image.new("RGB", (300, 200), "#545463")
+        draw = ImageDraw.Draw(reference)
+        for x in range(-120, 300, 17):
+            draw.line((x, 0, x+129, 200), fill="#f0f3ff", width=4)
+        source = self.folder / "сжатое фото.jpg"
+        reference.save(source, quality=40)
+        before = source.read_bytes()
+        original, _ = pc.preview_image(source)
+        preview, _ = pc.preview_image(source, auto=True)
+        self.assertLess(self.error(reference, preview), self.error(reference, original)*0.90)
+        path = pc.convert_image(source, Path(source.name), self.folder / "out", "PNG", auto=True)
+        with Image.open(path) as result:
+            self.assertEqual(result.size, reference.size)
+            self.assertEqual(result.tobytes(), preview.tobytes())
+        self.assertEqual(before, source.read_bytes())
+
     def test_truncated_weights_rejected_before_native_call(self):
-        path = self.folder / "bad.sr"
-        path.write_bytes(b"bad")
-        with patch.object(print_ai, "MODEL", path):
-            with self.assertRaisesRegex(ValueError, "модель"):
-                print_ai._model.__wrapped__()
-            (self.folder / "deblur.sr").write_bytes(print_ai.MODEL.read_bytes())
-            with self.assertRaisesRegex(ValueError, "модель"):
-                print_ai._model.__wrapped__(True)
+        (self.folder / "assets").mkdir()
+        with patch.object(print_ai, "ROOT", self.folder):
+            for name in print_ai.MODELS:
+                (self.folder / "assets" / f"{name}.sr").write_bytes(b"bad")
+                with self.subTest(model=name), self.assertRaisesRegex(ValueError, "модель"):
+                    print_ai._model.__wrapped__(name)
 
     def test_jpeg_in_place_keeps_original_and_orientation(self):
         path = self.folder / "Портрет.jpg"

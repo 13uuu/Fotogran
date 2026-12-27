@@ -21,7 +21,7 @@ from queue import SimpleQueue
 from threading import Event, Lock, Thread
 from tkinter import filedialog, font, simpledialog, ttk
 
-from PIL import Image, ImageCms, ImageChops, ImageDraw, ImageFilter, ImageGrab, ImageMath, ImageOps, ImageTk, features
+from PIL import Image, ImageCms, ImageDraw, ImageFilter, ImageGrab, ImageMath, ImageOps, ImageTk, features
 
 import print_ai
 
@@ -184,7 +184,7 @@ def preview_image(
         pixels, _ = prepare_pixels(original, keep_alpha=True)
         if auto:
             # Как при сохранении, оцениваем размытие в исходном разрешении.
-            pixels = print_ai.enhance(pixels)
+            pixels = print_ai.enhance(pixels, None, getattr(original, "quantization", None))
             pixels.thumbnail(bounds, RESAMPLE)
         return pixels, size
 
@@ -307,7 +307,7 @@ def convert_image(
         pixels, icc = prepare_pixels(image, keep_alpha=target in {"PNG", "WebP", "HEIC"})
         options = defaults.copy()
         if auto:
-            pixels = print_ai.enhance(pixels, progress)
+            pixels = print_ai.enhance(pixels, progress, getattr(image, "quantization", None))
             if target == "JPEG":
                 # Сохраняем цветовую детализацию при повторном кодировании.
                 options.update(quality=95, subsampling=0)
@@ -640,7 +640,7 @@ class FolderPicker:
                 self.up_button.configure(
                     state="normal" if self.directory != self.directory.parent else "disabled"
                 )
-        if self.preview_job is not None and self.preview_job[1].done():
+        if not self.cover and self.preview_job is not None and self.preview_job[1].done():
             name, job = self.preview_job
             self.preview_job = None
             if self.tree.selection() == (name,):
@@ -876,29 +876,6 @@ def wave_mask(size, x, y, fraction):
     return mask.filter(ImageFilter.GaussianBlur(2)).resize(size, Image.Resampling.BILINEAR)
 
 
-def recolor_surface(image, old, new):
-    # Таблица яркости для нейтральных тонов, с интерполяцией сглаженных краёв.
-    def rgb(value):
-        return bytes.fromhex(value[1:])
-
-    stops = sorted((round(sum(rgb(old[key])) / 3), rgb(new[key]))
-                   for key in ("bg", "card", "preview", "button", "hover", "edge", "muted", "text"))
-    table = []
-    for i in range(256):
-        a, b = max((pair for pair in stops if pair[0] <= i), default=stops[0])
-        c, d = min((pair for pair in stops if pair[0] >= i), default=stops[-1])
-        table.extend(round(u + (v-u)*(i-a)/max(1, c-a)) for u, v in zip(b, d))
-    neutral = image.convert("L", (1/3, 1/3, 1/3, 0))
-    neutral.putpalette(table)
-    # ClearType даёт красные и синие субпиксели по краям букв. Оставляем
-    # исходный цвет только там, где он занимает сплошную область.
-    small = image.reduce(3)
-    accent = ImageChops.subtract(small.getchannel("B"), small.getchannel("R"))
-    mask = accent.point(lambda n: 255 if n > 90 else 0).filter(ImageFilter.MinFilter(3))
-    mask = mask.filter(ImageFilter.MaxFilter(5)).resize(image.size, Image.Resampling.NEAREST)
-    return Image.composite(image, neutral.convert("RGB"), mask)
-
-
 class AISwitch(tk.Canvas):
     def __init__(self, parent, app, family):
         super().__init__(parent, width=1, height=39, highlightthickness=0,
@@ -1050,7 +1027,7 @@ class FormatButton(ttk.Button):
 
     def open(self, event=None):
         app = self.app
-        if self.instate(["disabled"]) or app.menu or app.sheet:
+        if self.instate(["disabled"]) or app.menu or app.sheet or app.cover:
             return "break"
         root, p = app.root, app.palette
         box = tk.Canvas(root, bg=p["card"], highlightthickness=0, cursor="hand2")
@@ -1251,10 +1228,13 @@ class MiaSticker(ttk.Label):
         index = int((time.monotonic() - self.started) / self.delay)
         try:
             self.frames.seek(index % self.frames.n_frames)
-            self.picture = ImageTk.PhotoImage(self.frames, master=self)
+            if hasattr(self, "picture"):
+                self.picture.paste(self.frames)
+            else:
+                self.picture = ImageTk.PhotoImage(self.frames, master=self)
+                self.configure(image=self.picture)
         except (OSError, EOFError):
             return
-        self.configure(image=self.picture)
         deadline = self.started + (index + 1) * self.delay
         self.timer = self.after(max(1, math.ceil((deadline - time.monotonic()) * 1000)), self.play)
 
@@ -1485,6 +1465,7 @@ class PhotoViewer(tk.Canvas):
         self.zoom = self.target = 1.0
         self.closing = False
         self.drag_origin = None
+        self.drag_pending = False
         self._transition = None
         self.item = self.create_image(0, 0, anchor="nw")
         self.photo = None
@@ -1704,16 +1685,28 @@ class PhotoViewer(tk.Canvas):
         height = width*self.preview.height/self.preview.width
         self.cx = max(32-width/2, min(self.winfo_width()+width/2-32, self.cx + event.x-x))
         self.cy = max(32-height/2, min(self.winfo_height()+height/2-32, self.cy + event.y-y))
+        # Движения мыши часто приходят быстрее отрисовки. Применяем все
+        # смещения, но обновляем видимый участок один раз за цикл Tk.
+        if not self.drag_pending:
+            self.cancel_detail()
+            self.drag_pending = True
+            self.after_idle(self.paint_drag)
+
+    def paint_drag(self):
+        self.drag_pending = False
+        if self.closing or self._transition:
+            return
         if self.tiles:
             self.draw_tiles()
         else:
-            self.cancel_detail()
-            self.render(self.cx, self.cy, width)
+            self.render(self.cx, self.cy, self.width*self.zoom)
+            if not self.drag_origin:
+                self.sharpen()
 
     def release(self, event):
         if self.drag_origin:
             self.drag_origin = None
-            if not (self.tiles or self.detail or self._transition or self.closing):
+            if not (self.drag_pending or self.tiles or self.detail or self._transition or self.closing):
                 self.sharpen()
 
     def dismiss(self):
@@ -1840,7 +1833,7 @@ class ConverterApp:
         ttk.Button(header, style="Header.TButton", text="О программе", command=self.show_about).grid(
             row=0, column=2, sticky="e", padx=(0, 8)
         )
-        self.theme_button = ttk.Button(header, style="Header.TButton", command=self.toggle_theme)
+        self.theme_button = ttk.Button(header, style="Header.TButton", width=14, command=self.toggle_theme)
         self.theme_button.grid(row=0, column=3, sticky="e")
 
         main = ttk.Frame(root, padding=(26, 0, 26, 18))
@@ -1963,6 +1956,8 @@ class ConverterApp:
         footer.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(14, 0))
         footer.columnconfigure(0, weight=1)
         self.progress = tk.Canvas(footer, height=8, width=1, highlightthickness=0)
+        self.progress.create_line(4, 4, 4, 4, width=7, capstyle="round", tags="track")
+        self.progress.create_line(4, 4, 4, 4, width=7, capstyle="round", tags="fill", state="hidden")
         self.progress.bind("<Configure>", self.animate)
         self.progress.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
         self.status_label = ttk.Label(footer, textvariable=self.status, style="Card.TLabel")
@@ -2006,40 +2001,52 @@ class ConverterApp:
         if self.viewer or self.sheet or self.menu or self.cover or self.closing:
             return
         self.ai_switch.stop_burst()
-        image = window_image(self.root)
+        root = self.root
+        root.update_idletasks()
+        image = window_image(root)
         self.dark = not self.dark
-        if image is None:
+        if image is None or image.size != (root.winfo_width(), root.winfo_height()):
             self.apply_theme()
             return
         button = self.theme_button
-        x = button.winfo_rootx() - self.root.winfo_rootx() + button.winfo_width()//2
-        y = button.winfo_rooty() - self.root.winfo_rooty() + button.winfo_height()//2
-        cover = self.cover = tk.Label(self.root, borderwidth=0, highlightthickness=0)
-        cover.photo = ImageTk.PhotoImage(image, master=self.root)
+        x = button.winfo_rootx() - root.winfo_rootx() + button.winfo_width()//2
+        y = button.winfo_rooty() - root.winfo_rooty() + button.winfo_height()//2
+        cover = self.cover = tk.Label(root, borderwidth=0, highlightthickness=0)
+        cover.photo = ImageTk.PhotoImage(image, master=root)
         cover.configure(image=cover.photo)
         cover.bind("<Destroy>", lambda e: setattr(self, "cover", None))
-        # Tk перерисовывает дочерние элементы по очереди. Накрываем их единым
-        # кадром, пока под ним меняются все стили, и оставляем снимок без изменений.
-        cover.place(x=0, y=0)
-        cover.update_idletasks()
-        old = self.palette
-        self.apply_theme()
-        self.draw_preview()
-        target = recolor_surface(image, old, self.palette)
-        bounds = self.canvas.bbox("picture") or self.canvas.bbox("art")
-        if bounds:
-            dx = self.canvas.winfo_rootx() - self.root.winfo_rootx()
-            dy = self.canvas.winfo_rooty() - self.root.winfo_rooty()
-            rect = tuple(v + d for v, d in zip(bounds, (dx, dy, dx, dy)))
-            if self.canvas.find_withtag("art"):
-                target.paste(self.art_image, rect[:2], self.art_image)
-            else:
-                target.paste(image.crop(rect), rect)
+        # Пока Tk перестраивает стили, на Windows удерживаем старый кадр
+        # поверх клиента. Снимок по HWND видит только сам клиент под ним.
+        shield = None
+        try:
+            if sys.platform == "win32":
+                shield = tk.Toplevel(root)
+                shield.withdraw()
+                shield.overrideredirect(True)
+                shield.transient(root)
+                shield.geometry(f"+{root.winfo_rootx()}+{root.winfo_rooty()}")
+                tk.Label(shield, image=cover.photo, borderwidth=0, highlightthickness=0).pack()
+                shield.deiconify()
+                shield.update_idletasks()
+            self.apply_theme()
+            root.update_idletasks()
+            target = window_image(root)
+            if target is None or target.size != image.size:
+                cover.destroy()
+                return
+            cover.place(x=0, y=0)
+            cover.update_idletasks()
+        finally:
+            if shield is not None:
+                shield.destroy()
+
         def redraw(t):
+            if t <= 0 or t >= 1:
+                return
             alpha = wave_mask(image.size, x, y, t)
             cover.photo.paste(Image.composite(target, image, alpha))
 
-        transition(cover, 0.48, redraw, cover.destroy)
+        transition(cover, 0.44, redraw, cover.destroy)
 
     def show(self) -> None:
         root = self.root
@@ -2221,10 +2228,17 @@ class ConverterApp:
         self.ai_switch.draw()
         self.canvas.configure(background=p["card"])
         self.progress.configure(background=p["card"])
+        self.progress.itemconfigure("track", fill=p["button"])
+        self.progress.itemconfigure("fill", fill=p["accent_hover"])
         self.animate()
         self.theme_button.configure(text="Светлая тема" if self.dark else "Тёмная тема")
         self.refresh_caption()
-        self.schedule_draw()
+        # Цвет рамки меняется независимо от фотографии. Не масштабируем
+        # исходник повторно при переключении темы.
+        if self.preview_photo is not None:
+            self.canvas.itemconfigure("surface", fill=p["preview"])
+        else:
+            self.schedule_draw()
 
     def pick_file(self) -> None:
         selected = filedialog.askopenfilename(
@@ -2431,7 +2445,7 @@ class ConverterApp:
         self.canvas.create_polygon(
             r, 0, width-r, 0, width, 0, width, r, width, height-r, width, height,
             width-r, height, r, height, 0, height, 0, height-r, 0, r, 0, 0,
-            smooth=True, fill=p["preview"],
+            smooth=True, fill=p["preview"], tags="surface",
         )
         self.reveal = 0.0
         if self.preview_data is None:
@@ -2482,8 +2496,7 @@ class ConverterApp:
 
         bar = self.progress
         span = max(1, bar.winfo_width() - 8)
-        bar.delete("all")
-        bar.create_line(4, 4, span+4, 4, width=7, capstyle="round", fill=self.palette["button"])
+        bar.coords("track", 4, 4, span+4, 4)
         busy = self.scan_job is not None or self.check_job is not None or (
             self.batch is not None and not self.progress_target)
         if busy:
@@ -2500,9 +2513,9 @@ class ConverterApp:
             else:
                 self.progress_shown = self.progress_target
             right = self.progress_shown
+        bar.itemconfigure("fill", state="normal" if right else "hidden")
         if right:
-            bar.create_line(4 + left*span, 4, 4 + right*span, 4, width=7, capstyle="round",
-                            fill=self.palette["accent_hover"])
+            bar.coords("fill", 4 + left*span, 4, 4 + right*span, 4)
         if moving:
             self.motion_id = self.root.after(16, self.next_frame)
 
@@ -2698,7 +2711,7 @@ class ConverterApp:
                 self.scan_errors = [str(error)]
             self.apply_filter()
 
-        if self.preview_job is not None and self.preview_job[1].done():
+        if not self.cover and self.preview_job is not None and self.preview_job[1].done():
             path, job, auto = self.preview_job
             self.preview_job = None
             if path == self.preview_path:

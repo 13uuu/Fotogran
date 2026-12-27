@@ -80,7 +80,7 @@ def build(work: Path, sevenzip: str) -> None:
     build_windows(runtime)
     assets = runtime / "assets"
     assets.mkdir()
-    for name in ("print.sr", "deblur.sr", "thinking.webp", "welcome.webp"):
+    for name in ("print.sr", "deblur.sr", "jpeg.sr", "thinking.webp", "welcome.webp"):
         shutil.copyfile(ROOT / "assets" / name, assets / name)
     shutil.copyfile(HERE / "start.py", runtime / "start.py")
     for image in ["modern-header.bmp", "modern-wizard.bmp"]:

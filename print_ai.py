@@ -9,20 +9,19 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageFilter, ImageStat
 
 ROOT = Path(__file__).resolve().parent
-MODEL = ROOT / "assets" / "print.sr"
+MODELS = {"print": ("refine", 1377), "deblur": ("restore", 7460), "jpeg": ("deblock", 1377)}
 LIBRARY = ROOT / ("print_sr.dll" if os.name == "nt" else "print_sr.so")
 STRIPE_PIXELS = 256 * 1024
 
 
-@lru_cache(maxsize=2)
-def _model(deblur=False):
-    weights = ctypes.c_float * (7460 if deblur else 1377)
-    path = MODEL.with_name("deblur.sr") if deblur else MODEL
-    data = path.read_bytes()
+@lru_cache(maxsize=3)
+def _model(name):
+    function, count = MODELS[name]
+    weights = ctypes.c_float * count
+    data = (ROOT / "assets" / f"{name}.sr").read_bytes()
     if len(data) != ctypes.sizeof(weights):
         raise ValueError("Повреждена модель для печати")
-    library = ctypes.CDLL(str(LIBRARY))
-    predict = library.restore if deblur else library.refine
+    predict = getattr(ctypes.CDLL(str(LIBRARY)), function)
     predict.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_char_p,
                         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
                         ctypes.c_size_t, ctypes.c_void_p]
@@ -30,8 +29,9 @@ def _model(deblur=False):
     return predict, weights.from_buffer_copy(data)
 
 
-def _details(gray, size, progress, *, deblur=False):
-    predict, weights = _model(deblur)
+def _details(gray, size, progress, model):
+    predict, weights = _model(model)
+    deblur = model == "deblur"
     w, h = gray.size
     rows = max(1, STRIPE_PIXELS // w)
     src = gray.tobytes()
@@ -45,10 +45,15 @@ def _details(gray, size, progress, *, deblur=False):
 
     # CDLL освобождает GIL. Для каждого пикселя доступно полное окружение.
     workers = min(4, os.cpu_count() or 1)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for bottom in pool.map(stripe, range(0, h, rows)):
-            if progress:
-                progress(bottom / h)
+    if rows >= h:
+        stripe(0)
+        if progress:
+            progress(1)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for bottom in pool.map(stripe, range(0, h, rows)):
+                if progress:
+                    progress(bottom / h)
     if not deblur:
         return Image.frombuffer("L", gray.size, dst, "raw", "L", 0, 1)
     detail = Image.frombuffer("L", (2*w, 2*h), dst, "raw", "L", 0, 1)
@@ -105,7 +110,7 @@ def _reduce_noise(pixels, gray):
     return Image.composite(smooth, pixels, mask), Image.composite(low, gray, mask), True
 
 
-def enhance(pixels, progress=None):
+def enhance(pixels, progress=None, quantization=None):
     size = pixels.size
     gray = pixels.convert("L")
     if pixels.mode == "RGBA":
@@ -118,22 +123,27 @@ def enhance(pixels, progress=None):
     medium = _softness(gray.reduce(2))
     strength = max(fine, min(1, (medium-0.22)*2))
     report = (lambda t: progress(0.8*t)) if progress else None
+    # Первый коэффициент таблицы JPEG описывает шаг квантования средней
+    # яркости блока 8×8. При крупном шаге резкость подчеркнула бы сетку.
+    table = (quantization or {}).get(0)
     if strength > 0.24:
         # При обучении радиус размытия составляет около одного шага сети.
         wide = _softness(gray.reduce(4)) if medium else 0
         scale = 1.15 + 1.8 * medium + 5.25 * wide**2
         coarse = gray.resize(tuple(round(n/scale) for n in size), Image.Resampling.LANCZOS)
-        detail = _details(coarse, size, report, deblur=True)
+        detail = _details(coarse, size, report, "deblur")
         del coarse
         detail = detail.filter(ImageFilter.GaussianBlur(0.2 * scale))
         gain = min(0.69, 0.9 * strength)
         limit = 6 + round(42 * strength)
+    elif table and table[0] >= 8 and not denoised and (table[0] >= 11 or fine == 0):
+        detail = _details(gray, size, report, "jpeg")
+        gain, limit = 10 / 48, 16
     else:
-        detail = _details(gray, size, report)
-        # Маленькие снимки требуют более выраженного микроконтраста при печати.
-        # После шумоподавления не усиливаем остаточное зерно.
+        detail = _details(gray, size, report, "print")
+        # На резких снимках и после шумоподавления сдерживаем микроконтраст.
         small = min(1, max(0, (1800 - max(size))/900))
-        gain = 0.04 if denoised else 0.10 + 0.14 * small
+        gain = 0.04 if denoised else 0.08 + 0.16 * small * min(1, fine * 25)
         limit = 6 + round(12 * small)
     del gray
     result = pixels.copy()

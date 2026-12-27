@@ -13,9 +13,10 @@ static inline size_t edge(size_t pos, size_t length, int radius) {
     return pos < length ? pos : length - 1;
 }
 
-static inline void forward(const float *w1, const unsigned char *src, size_t width,
+/* Specialize the fixed layer widths so Clang can vectorize the inner loops. */
+static inline __attribute__((always_inline)) void forward(const float *w1, const unsigned char *src, size_t width,
                            size_t height, size_t top, size_t bottom, unsigned char *dst,
-                           int side, int first, int second, int factor) {
+                           int side, int first, int second, int factor, int sharpen) {
     const int outputs = factor*factor;
     const int radius = side / 2;
     const float *b1 = w1 + side*side*first, *w2 = b1 + first;
@@ -31,13 +32,17 @@ static inline void forward(const float *w1, const unsigned char *src, size_t wid
             for (int j = 0; j < first; ++j) a[j] = b1[j];
             const int center = line[radius][x];
             int low = center, high = center, sum = 0;
-            for (int i = 0; i < side*side; ++i) {
-                int sample = line[i / side][edge(x + i % side, width, radius)];
-                if (sample < low) low = sample;
-                if (sample > high) high = sample;
-                sum += sample;
-                float input = (sample - center) * (1.f / 48);
-                for (int j = 0; j < first; ++j) a[j] += input * w1[i*first+j];
+            for (int row = 0; row < side; ++row) {
+                for (int col = 0; col < side; ++col) {
+                    int i = row*side + col;
+                    int sample = line[row][edge(x + col, width, radius)];
+                    if (sample < low) low = sample;
+                    if (sample > high) high = sample;
+                    sum += sample;
+                    if (center == sample) continue;
+                    float input = (sample - center) * (1.f / 48);
+                    for (int j = 0; j < first; ++j) a[j] += input * w1[i*first+j];
+                }
             }
             for (int j = 0; j < second; ++j) b[j] = b2[j];
             for (int i = 0; i < first; ++i) {
@@ -54,7 +59,7 @@ static inline void forward(const float *w1, const unsigned char *src, size_t wid
             float limit = (factor == 1 ? 20 : 10) + 3*margin;
             for (int j = 0; j < outputs; ++j) {
                 float delta = 48.f * out[j];
-                if (factor == 1) {
+                if (sharpen) {
                     delta += clamp(center - sum / 25.f, 20.f);
                     /* Avoid emphasizing JPEG blocks on nearly flat surfaces. */
                     if (high - low < 32) delta *= (high - low) / 32.f;
@@ -75,10 +80,15 @@ static inline void forward(const float *w1, const unsigned char *src, size_t wid
 
 EXPORT void refine(const float *weights, const unsigned char *src, size_t width,
                     size_t height, size_t top, size_t bottom, unsigned char *dst) {
-    forward(weights, src, width, height, top, bottom, dst, 5, 32, 16, 1);
+    forward(weights, src, width, height, top, bottom, dst, 5, 32, 16, 1, 1);
 }
 
 EXPORT void restore(const float *weights, const unsigned char *src, size_t width,
                     size_t height, size_t top, size_t bottom, unsigned char *dst) {
-    forward(weights, src, width, height, top, bottom, dst, 9, 64, 32, 2);
+    forward(weights, src, width, height, top, bottom, dst, 9, 64, 32, 2, 0);
+}
+
+EXPORT void deblock(const float *weights, const unsigned char *src, size_t width,
+                    size_t height, size_t top, size_t bottom, unsigned char *dst) {
+    forward(weights, src, width, height, top, bottom, dst, 5, 32, 16, 1, 0);
 }
