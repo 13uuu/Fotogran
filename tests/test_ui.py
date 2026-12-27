@@ -209,6 +209,40 @@ class InterfaceTests(unittest.TestCase):
         self.wait_for(lambda: not switch.enabled and app.preview_data and app.preview_data.size == (30, 40))
         self.assertNotIn("→", app.photo_size.get())
 
+    def check_sticker(self, name):
+        art = self.app.sheet.art
+        self.assertEqual(Path(art.frames.filename).name, name)
+        start = art.frames.tell()
+        first = pc.ImageTk.getimage(art.picture)
+        self.wait_for(lambda: (art.frames.tell() - start) % art.frames.n_frames >= 4)
+        self.assertTrue(pc.ImageChops.difference(pc.ImageTk.getimage(art.picture), first).getbbox(alpha_only=False))
+        return art
+
+    def test_sticker_loop_and_cleanup(self):
+        self.show_app()
+        app = self.app
+        pc.MiaWelcome(app)
+        art = self.check_sticker("welcome.webp")
+        self.assertEqual(art.frames.n_frames, 200)
+        self.assertAlmostEqual(art.delay, 0.02)
+        # Перейти через границу цикла без ожидания четырёх секунд.
+        art.started = time.monotonic() - (art.frames.n_frames - 8)*art.delay
+        self.wait_for(lambda: art.frames.tell() > 185)
+        self.wait_for(lambda: art.frames.tell() < 15)
+        app.escape(None)
+        self.wait_for(lambda: not app.sheet)
+        self.assertIsNone(art.timer)
+        self.assertFalse(app.ai_switch.enabled)
+        self.assertIsNone(self.root.grab_current())
+
+    def test_sticker_missing_still_allows_welcome(self):
+        self.show_app()
+        with patch.object(pc.Image, "open", side_effect=FileNotFoundError):
+            pc.MiaWelcome(self.app)
+        self.assertIsNone(self.app.sheet.art.timer)
+        self.app.sheet.start.invoke()
+        self.wait_for(lambda: not self.app.sheet and self.app.ai_switch.enabled)
+
     def test_welcome_enables_auto_without_starting_a_batch(self):
         app = self.app
         app.install_directory = self.folder
@@ -217,6 +251,7 @@ class InterfaceTests(unittest.TestCase):
             self.wait_for(lambda: app.sheet)
             take.assert_called_once_with(pc.APP_VERSION)
         self.assertIsInstance(app.sheet, pc.MiaWelcome)
+        self.check_sticker("welcome.webp")
         self.assertEqual(app.sheet.start["text"], "Поехали!")
         app.sheet.start.invoke()
         self.wait_for(lambda: not app.sheet and app.ai_switch.enabled and app.preview_data
@@ -278,8 +313,7 @@ class InterfaceTests(unittest.TestCase):
                 self.assertIsInstance(app.sheet, pc.MiaProgress)
                 self.assertIs(app.sheet.winfo_toplevel(), self.root)
                 sheet = app.sheet
-                before = sheet.art.itemcget(sheet.avatar, "image")
-                self.wait_for(lambda: sheet.art.itemcget(sheet.avatar, "image") != before)
+                art = self.check_sticker("thinking.webp")
                 app.ai_switch.set(False)
                 self.assertTrue(app.ai_switch.enabled)
                 app.escape(None)
@@ -290,6 +324,7 @@ class InterfaceTests(unittest.TestCase):
             finally:
                 finish.set()
             self.wait_for(lambda: app.batch is None and app.sheet is None)
+        self.assertIsNone(art.timer)
         with pc.Image.open(app.output_folder() / self.source.name) as result:
             self.assertEqual(result.size, (45, 60))
         self.assertEqual(app.last_report.converted, 1)

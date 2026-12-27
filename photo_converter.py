@@ -1127,16 +1127,52 @@ class Sheet(tk.Frame):
             self.previous_focus.focus_set()
 
 
+class MiaSticker(ttk.Label):
+    """Показывает один кадр WebP за раз. Все кадры имеют одинаковую длительность."""
+    def __init__(self, sheet, name):
+        super().__init__(sheet, style="Card.TLabel", image=sheet.app.brand_icon, takefocus=True)
+        self.frames = None
+        self.timer = None
+        try:
+            self.frames = Image.open(Path(__file__).with_name("assets") / name)
+            self.frames.load()
+            self.delay = self.frames.info["duration"] / 1000
+        except (OSError, KeyError):
+            return
+        self.started = time.monotonic()
+        self.play()
+
+    def play(self):
+        self.timer = None
+        if self.master.closing:
+            return
+        if not self.winfo_toplevel().winfo_viewable():
+            self.timer = self.after(150, self.play)
+            return
+        # При задержке интерфейса пропускаем просроченные кадры.
+        index = int((time.monotonic() - self.started) / self.delay)
+        try:
+            self.frames.seek(index % self.frames.n_frames)
+            self.picture = ImageTk.PhotoImage(self.frames, master=self)
+        except (OSError, EOFError):
+            return
+        self.configure(image=self.picture)
+        deadline = self.started + (index + 1) * self.delay
+        self.timer = self.after(max(1, math.ceil((deadline - time.monotonic()) * 1000)), self.play)
+
+    def destroy(self):
+        if self.timer is not None:
+            self.after_cancel(self.timer)
+        if self.frames is not None:
+            self.frames.close()
+        super().destroy()
+
+
 class MiaWelcome(Sheet):
     def __init__(self, app):
         super().__init__(app, "")
-        try:
-            with Image.open(Path(__file__).with_name("assets") / "welcome.png") as icon:
-                icon.thumbnail((172, 172), RESAMPLE)
-                self.portrait = ImageTk.PhotoImage(icon, master=self)
-        except OSError:
-            self.portrait = app.brand_icon
-        ttk.Label(self, image=self.portrait, style="Card.TLabel").pack(pady=(4, 2))
+        self.art = MiaSticker(self, "welcome.webp")
+        self.art.pack(pady=(4, 2))
         ttk.Label(self, text="Привет, я Мия!", style="Heading.TLabel").pack()
         ttk.Label(
             self, text="Попробуй новый режим «ИИ». Я подберу увеличение для каждого фото "
@@ -1156,19 +1192,8 @@ class MiaProgress(Sheet):
     def __init__(self, app, *, preview=False):
         super().__init__(app, "")
         self.preview = preview
-        self.art = tk.Canvas(self, width=300, height=164, background=app.palette["card"],
-                             highlightthickness=0, takefocus=True)
-        self.art.pack()
-        if not app.mia_frames:
-            try:
-                app.mia_frames = self.load_frames(app.root)
-            except OSError:
-                # Отсутствие картинки не должно блокировать конвертацию.
-                app.mia_frames = dict.fromkeys(range(-6, 7), app.brand_icon)
-        if "body" in app.mia_frames:
-            self.art.create_image(150, 104, image=app.mia_frames["body"])
-        self.avatar = self.art.create_image(141, 72, image=app.mia_frames[0])
-        self.dots = [self.art.create_oval(0, 0, 0, 0, outline="") for _ in range(3)]
+        self.art = MiaSticker(self, "thinking.webp")
+        self.art.pack(pady=(0, 4))
         self.started = time.monotonic()
         title, note = "Мия улучшает фото", "Подготовка к печати…"
         if preview:
@@ -1190,19 +1215,6 @@ class MiaProgress(Sheet):
             self.stop.pack(pady=(0, 12))
         self.present(self.art)
 
-    @staticmethod
-    def load_frames(root):
-        # Левая часть спрайта вращается вокруг шеи, правая остаётся на месте.
-        with Image.open(Path(__file__).with_name("assets") / "mia.png") as icon:
-            w = icon.width // 2
-            head = icon.crop((0, 0, w, icon.height)).resize((144, 144), RESAMPLE)
-            body = icon.crop((w, 0, 2*w, icon.height)).resize((134, 134), RESAMPLE)
-        frames = {"body": ImageTk.PhotoImage(body, master=root)}
-        for angle in range(-6, 7):
-            rotated = head.rotate(angle, Image.Resampling.BICUBIC, center=(80, 108))
-            frames[angle] = ImageTk.PhotoImage(rotated, master=root)
-        return frames
-
     def dismiss(self, accepted=False):
         # Esc и системное закрытие не должны убирать карточку во время обработки.
         return
@@ -1215,16 +1227,6 @@ class MiaProgress(Sheet):
         busy = (app.preview_job or app.scan_job) if self.preview else app.batch
         if not busy and (elapsed >= 0.9 or (not self.preview and not app.last_report)):
             super().dismiss()
-            return
-        angle = round(6*math.sin(3.2*elapsed))
-        self.art.itemconfigure(self.avatar, image=app.mia_frames[angle])
-        self.art.coords(self.avatar, 141, 72+1.6*math.sin(6.4*elapsed))
-        for i, dot in enumerate(self.dots):
-            wave = (1 + math.sin(5.5*elapsed - i*1.1))/2
-            x, y = 201+14*i, 33-4*wave
-            radius = 3+wave
-            self.art.coords(dot, x-radius, y-radius, x+radius, y+radius)
-            self.art.itemconfigure(dot, fill=app.palette["accent_hover" if wave > .5 else "muted"])
 
     def refresh(self, report, batch):
         if not report.running:
@@ -1697,7 +1699,6 @@ class ConverterApp:
         self.photo_size = tk.StringVar()
 
         self.viewer = None
-        self.mia_frames = {}
         self.minimize_requested = False
         self.menu = None
         self.sheet = None

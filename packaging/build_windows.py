@@ -13,8 +13,6 @@ import sys
 import tempfile
 from urllib.request import urlopen
 
-from PIL import Image
-
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))
@@ -80,11 +78,8 @@ def build(work: Path, sevenzip: str) -> None:
         shutil.copyfile(ROOT / filename, runtime / filename)
     assets = runtime / "assets"
     assets.mkdir()
-    shutil.copyfile(ROOT / "assets" / "print.lut", assets / "print.lut")
-    for name, size in (("mia.png", (600, 300)), ("welcome.png", (192, 192))):
-        with Image.open(ROOT / "assets" / name) as icon:
-            icon.thumbnail(size, Image.Resampling.LANCZOS)
-            icon.save(assets / name)
+    for name in ("print.lut", "thinking.webp", "welcome.webp"):
+        shutil.copyfile(ROOT / "assets" / name, assets / name)
     shutil.copyfile(HERE / "start.py", runtime / "start.py")
     for image in ["modern-header.bmp", "modern-wizard.bmp"]:
         shutil.copyfile(work / "original" / "$PLUGINSDIR" / image, work / image)
