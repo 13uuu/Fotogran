@@ -1,4 +1,4 @@
-# Сборка Fotogran 2.1.5 для Windows x64
+# Сборка Fotogran 2.1.6 для Windows x64
 
 ## Запуск исходников
 

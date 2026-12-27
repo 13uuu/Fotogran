@@ -43,7 +43,7 @@ APP_ID = "Fotogran.PhotoConverter"
 APP_HEADING = "Конвертация фото"
 APP_AUTHOR = "13uuu"
 APP_SUPPORT = "OpenAI Codex"
-APP_VERSION = "2.1.5"
+APP_VERSION = "2.1.6"
 ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 FORMATS = {
     "HEIC": ("HEIF", (".heic", ".heif"), {"quality": 90}),
@@ -715,6 +715,29 @@ class Batch:
     converted: int = 0
     skipped: int = 0
     detail_progress: float = 0.0
+
+    def check_outputs(self) -> tuple[int, list[Path]]:
+        encoder, extensions, _ = FORMATS[self.format]
+        same = 0
+        pending = []
+        for path in self.files:
+            if self.stop.is_set():
+                return 0, []
+            if path.suffix.lower() in extensions:
+                # Сверяем заголовок без декодирования. Переименованный PNG
+                # с расширением .jpg всё равно нужно преобразовать в JPEG.
+                try:
+                    with Image.open(path) as image:
+                        if image.format == encoder:
+                            same += 1
+                            if not self.auto:
+                                continue
+                except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+                    # О проблеме с конкретным файлом сообщит run_worker.
+                    pass
+            pending.append(path)
+        duplicates = existing_outputs(tuple(pending), self.base, self.output, extensions, self.stop)
+        return same, duplicates
 
     def set_detail_progress(self, fraction):
         # В режиме ИИ обрабатываем один файл за раз. Tk опрашивает его, не создавая событий
@@ -2517,16 +2540,12 @@ class ConverterApp:
         files = tuple(self.files)
         target = self.to_format.get()
         self.batch = Batch(files, base, output, target, tuple(self.scan_errors), self.ai_switch.enabled)
-        if self.batch.auto:
-            MiaProgress(self)
-        self.check_job = self.aux.submit(
-            existing_outputs, files, base, output, FORMATS[target][1], self.batch.stop
-        )
+        self.check_job = self.aux.submit(self.batch.check_outputs)
         self.last_report = None
         self.progress_target = 0
         self.animate()
         self.status_label.configure(style="Card.TLabel")
-        self.status.set("Проверка совпадений имён…")
+        self.status.set("Проверка форматов и имён…")
         self.summary.set("")
         self.refresh_details(None)
         self.update_controls()
@@ -2536,10 +2555,10 @@ class ConverterApp:
         assert batch is not None and job is not None
         self.check_job = None
         try:
-            duplicates = job.result()
+            same, duplicates = job.result()
         except Exception as error:
             self.batch = None
-            self.status.set(f"Ошибка проверки имён · {error}")
+            self.status.set(f"Ошибка проверки файлов · {error}")
             self.status_label.configure(style="Warning.TLabel")
             self.update_controls()
             return
@@ -2548,23 +2567,46 @@ class ConverterApp:
             self.status.set("Проверка отменена")
             self.update_controls()
             return
+        if not same and not duplicates:
+            self.begin_batch(True)
+            return
+
+        messages = []
+        if same:
+            total = len(batch.files)
+            title = "Формат уже совпадает"
+            if same == total:
+                subject = "Фото" if total == 1 else "Все выбранные фото"
+                messages.append(f"{subject} уже в формате {batch.format}.")
+            else:
+                messages.append(f"В формате {batch.format} уже сохранено {same} из {total} фото.")
+            if batch.auto:
+                messages.append("Мия сохранит улучшенную копию. Оригинал останется без изменений."
+                                if total == 1 else "Мия сохранит улучшенные копии всех выбранных фото.")
+                action = "Улучшить фото"
+            elif same == total:
+                self.batch = None
+                self.status.set(f"Готово к конвертации · файлов {total}")
+                self.update_controls()
+                self.show_message(
+                    title, messages[0] + "\n\nДля конвертации выберите другой формат. "
+                    "Чтобы улучшить фото без смены формата, включите «ИИ».",
+                    "Выбрать формат", lambda accepted: self.to_box.open() if accepted else None,
+                )
+                return
+            else:
+                messages.append("Эти фото будут пропущены. Конвертировать остальные?")
+                action = "Продолжить"
         if duplicates:
-            # До согласия на создание копий обработка не начинается.
-            if isinstance(self.sheet, MiaProgress):
-                self.sheet.layer.destroy()
-                self.root.update_idletasks()
+            title = "Совпадение форматов и имён" if same else "Совпадение имён"
             examples = [short_path(path.relative_to(batch.output), 86) for path in duplicates[:3]]
             if len(duplicates) > len(examples):
                 examples.append(f"… и ещё {len(duplicates) - len(examples)}")
-            self.show_message(
-                "Совпадение имён",
-                f"В выбранной папке уже есть файлы {batch.format} с такими именами.\n\n"
-                + "\n".join(examples)
-                + "\n\nСуществующие файлы сохранятся. Новые копии получат номера.",
-                "Создать копии", self.begin_batch,
-            )
-            return
-        self.begin_batch(True)
+            messages.append(f"В выбранной папке уже есть файлы {batch.format} с такими именами.\n"
+                            + "\n".join(examples))
+            messages.append("Если имя занято, новая копия получит номер.")
+            action = "Создать копии"
+        self.show_message(title, "\n\n".join(messages), action, self.begin_batch)
 
     def begin_batch(self, accepted):
         batch = self.batch
@@ -2590,9 +2632,9 @@ class ConverterApp:
             self.update_controls()
 
     def advance_batch(self) -> None:
-        if self.check_job is not None and self.check_job.done():
-            if isinstance(self.sheet, MiaProgress) or not (self.sheet or self.cover or self.viewer):
-                self.finish_check()
+        if (self.check_job is not None and self.check_job.done()
+                and not (self.sheet or self.cover or self.viewer or self.menu)):
+            self.finish_check()
         batch = self.batch
         pool = self.pool
         if batch is None or pool is None:

@@ -77,6 +77,23 @@ class BatchTests(unittest.TestCase):
             ), [])
             listing.assert_not_called()
 
+    def test_check_aliases_and_ignore_duplicates_for_skipped_photos(self):
+        files = tuple(self.root / f"{i}.{ext}" for i, ext in enumerate(("JPG", "JpeG", "jpe")))
+        for path in files:
+            Image.new("RGB", (8, 8)).save(path, "JPEG")
+        # Расширение совпадает, но настоящее содержимое нужно конвертировать.
+        renamed = self.root / "переименован.jpg"
+        Image.new("RGB", (8, 8)).save(renamed, "PNG")
+        self.out.mkdir()
+        duplicate = self.out / "2.jpg"
+        duplicate.touch()
+        for auto in (False, True):
+            batch = pc.Batch((*files, renamed), self.root, self.out, "JPEG", (), auto)
+            self.assertEqual(batch.check_outputs(), (3, [duplicate] if auto else []))
+            batch.stop.set()
+            with patch.object(Image, "open", side_effect=AssertionError):
+                self.assertEqual(batch.check_outputs(), (0, []))
+
     def test_write_failure_removes_partial_file(self):
         source = self.root / "file.png"
         Image.new("RGB", (10, 5)).save(source)

@@ -116,7 +116,7 @@ Section "Фотогрань"
     CreateShortcut "$SMPROGRAMS\Фотогрань.lnk" "$INSTDIR\Fotogran.exe"
     WriteRegStr HKCU "${APPKEY}" "InstallDir" "$INSTDIR"
     WriteRegStr HKCU "${APPKEY}" "Version" "${VERSION}"
-    !if "${VERSION}" == "2.1.5"
+    !if "${VERSION}" == "2.1.6"
         WriteRegStr HKCU "${APPKEY}" "MiaWelcome" "${VERSION}"
     !endif
     WriteRegStr HKCU "${UNKEY}" "DisplayName" "Фотогрань"

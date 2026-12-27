@@ -162,7 +162,7 @@ def installed_directory() -> Path | None:
 
 
 def take_mia_welcome(version: str) -> bool:
-    """Установщик ставит метку при каждой установке 2.1.5, включая повторную."""
+    """Показываем приветствие один раз после установки версии с Мией."""
     if sys.platform != "win32":
         return False
     import winreg

@@ -151,14 +151,89 @@ class InterfaceTests(unittest.TestCase):
             self.assertIsNone(self.root.grab_current())
         self.assertFalse(output.exists())
 
-    def test_skipped_file_does_not_enable_open_button(self):
+    def test_same_format_can_cancel_or_choose_another_format(self):
+        self.show_app()
         app = self.app
-        app.to_format.set("PNG")
+        photo = self.folder / "Портрет.JPEG"
+        pc.Image.new("RGB", (50, 80)).save(photo)
+        original = photo.read_bytes()
+        app.choose_source(photo, False)
+        self.wait_for(lambda: app.preview_loaded == photo)
+        for choose in (False, True):
+            app.start_button.invoke()
+            self.wait_for(lambda: app.sheet)
+            sheet = app.sheet
+            self.assertIs(sheet.winfo_toplevel(), self.root)
+            self.assertEqual(sheet.layer.itemcget(sheet.title, "text"), "Формат уже совпадает")
+            panel, = sheet.winfo_children()
+            note, accept, cancel = panel.winfo_children()
+            self.assertIn("JPEG", note["text"])
+            self.assertEqual(accept["text"], "Выбрать формат")
+            self.assertEqual(cancel["text"], "Отмена")
+            self.assertIsNone(app.pool)
+            if choose:
+                accept.invoke()
+            else:
+                app.escape(None)
+            self.wait_for(lambda: not app.sheet)
+            self.assertEqual(bool(app.menu), choose)
+            self.assertIsNone(app.batch)
+            self.assertTrue(app.open_button.instate(["disabled"]))
+            self.assertFalse(app.output_folder().exists())
+        self.wait_for(lambda: not app.menu._transition)
+        app.menu.event_generate("<Down>")
+        app.menu.event_generate("<Return>")
+        self.wait_for(lambda: not app.menu)
+        self.assertEqual(app.to_format.get(), "PNG")
         app.start_button.invoke()
         self.wait_for(lambda: app.batch is None)
+        self.assertTrue((app.output_folder() / "Портрет.png").exists())
+        self.assertEqual(photo.read_bytes(), original)
+
+    def test_mixed_folder_prompts_once_before_any_write(self):
+        app = self.app
+        photo = self.folder / "уже.jpg"
+        pc.Image.new("RGB", (32, 24)).save(photo)
+        app.choose_source(self.folder, True)
+        self.wait_for(lambda: app.scan_job is None)
+        self.assertEqual(app.from_format.get(), pc.AUTO)
+        for accept in (False, True):
+            app.start_button.invoke()
+            self.wait_for(lambda: app.sheet)
+            panel, = app.sheet.winfo_children()
+            note, proceed, cancel = panel.winfo_children()
+            self.assertIn("1 из 2", note["text"])
+            self.assertIn("пропущены", note["text"])
+            self.assertIsNone(app.pool)
+            self.assertFalse(app.output_folder().exists())
+            (proceed if accept else cancel).invoke()
+            self.wait_for(lambda: not app.batch and not app.sheet)
+        self.assertEqual(app.last_report.converted, 1)
         self.assertEqual(app.last_report.skipped, 1)
-        self.assertTrue(app.open_button.instate(["disabled"]))
-        self.assertFalse(app.output_folder().exists())
+        self.assertEqual([p.name for p in app.output_folder().iterdir()], ["тест.jpg"])
+
+    def test_same_format_and_duplicate_share_one_ai_prompt(self):
+        self.show_app()
+        app = self.app
+        app.to_format.set("PNG")
+        app.ai_switch.set(True, welcome=True)
+        self.wait_for(lambda: not app.ai_switch._transition)
+        app.output_folder().mkdir()
+        existing = app.output_folder() / self.source.name
+        existing.write_bytes(b"keep")
+        app.start_button.invoke()
+        self.wait_for(lambda: app.sheet)
+        self.assertNotIsInstance(app.sheet, pc.MiaProgress)
+        panel, = app.sheet.winfo_children()
+        note, proceed, _ = panel.winfo_children()
+        self.assertIn("уже в формате PNG", note["text"])
+        self.assertIn(existing.name, note["text"])
+        self.assertIsNone(app.pool)
+        proceed.invoke()
+        self.wait_for(lambda: isinstance(app.sheet, pc.MiaProgress))
+        self.wait_for(lambda: not app.sheet and not app.batch)
+        self.assertEqual(existing.read_bytes(), b"keep")
+        self.assertTrue(existing.with_name("тест (2).png").is_file())
 
     def test_duplicate_prompt_and_report_reset(self):
         app = self.app
@@ -452,7 +527,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertIsNone(app.sheet)
             self.assertIsNone(app.preview_data)
 
-    def test_ai_waits_for_duplicate_confirmation_and_shows_mia_again(self):
+    def test_ai_waits_for_duplicate_confirmation_before_showing_mia(self):
         self.show_app()
         app = self.app
         app.ai_switch.set(True, welcome=True)
@@ -461,8 +536,8 @@ class InterfaceTests(unittest.TestCase):
         path = app.output_folder() / "тест.jpg"
         path.write_bytes(b"existing photo")
         app.start()
-        self.assertIsInstance(app.sheet, pc.MiaProgress)
-        self.wait_for(lambda: app.sheet and not isinstance(app.sheet, pc.MiaProgress))
+        self.wait_for(lambda: app.sheet)
+        self.assertNotIsInstance(app.sheet, pc.MiaProgress)
         self.assertIsNone(app.pool)
         app.sheet.dismiss(True)
         self.wait_for(lambda: isinstance(app.sheet, pc.MiaProgress))
@@ -488,6 +563,10 @@ class InterfaceTests(unittest.TestCase):
         with patch.object(pc.print_ai, "enhance", side_effect=slow):
             app.start_button.invoke()
             try:
+                self.wait_for(lambda: app.sheet)
+                self.assertNotIsInstance(app.sheet, pc.MiaProgress)
+                self.assertFalse(started.is_set())
+                app.sheet.dismiss(True)
                 self.wait_for(started.is_set)
                 self.assertIsInstance(app.sheet, pc.MiaProgress)
                 self.assertIs(app.sheet.winfo_toplevel(), self.root)
