@@ -879,6 +879,7 @@ class AISwitch(tk.Canvas):
         self.app = app
         self.enabled = False
         self.position = 0.0
+        self.burst = None
         self.face = font.Font(root=app.root, family=family, size=12, weight="bold")
         for event in ("<Configure>", "<FocusIn>", "<FocusOut>"):
             self.bind(event, self.draw)
@@ -895,6 +896,7 @@ class AISwitch(tk.Canvas):
         app = self.app
         if self.enabled == enabled or app.batch or app.sheet or app.cover or app.viewer or app.closing:
             return
+        self.stop_burst()
         self.enabled = enabled
         start = self.position
 
@@ -905,12 +907,81 @@ class AISwitch(tk.Canvas):
         def apply():
             if app.closing:
                 return
-            if enabled and not welcome and not (app.sheet or app.batch or app.viewer or app.cover or app.menu):
-                MiaProgress(app, preview=True)
+            if enabled and not (app.sheet or app.batch or app.viewer or app.cover or app.menu):
+                if welcome:
+                    self.sparkle()
+                else:
+                    MiaProgress(app, preview=True)
             if app.preview_path:
                 app.update_preview()
 
         transition(self, 0.16, slide, apply)
+
+    def stop_burst(self, event=None):
+        layer = self.burst
+        if layer is None:
+            return
+        self.burst = None
+        if getattr(layer, "_transition", None):
+            layer.after_cancel(layer._transition)
+        layer.destroy()
+        if event and event.type == tk.EventType.ButtonPress:
+            # Передаём клик настоящей кнопке под вспышкой.
+            target = self.winfo_containing(event.x_root, event.y_root)
+            if target:
+                target.event_generate("<ButtonPress-1>", x=event.x_root-target.winfo_rootx(),
+                                      y=event.y_root-target.winfo_rooty())
+
+    def sparkle(self):
+        root = self.app.root
+        root.update_idletasks()
+        image = window_image(root)
+        if image is None:
+            return
+        # Небольшой участок вокруг включённого переключателя, без отдельного окна.
+        radius = 110
+        x = self.winfo_rootx() - root.winfo_rootx() + self.winfo_width() - 15 - radius
+        y = self.winfo_rooty() - root.winfo_rooty() + self.winfo_height()//2 - radius
+        base = image.crop((x, y, x+2*radius, y+2*radius)).convert("RGBA")
+        layer = self.burst = tk.Label(root, borderwidth=0, highlightthickness=0)
+        layer.photo = ImageTk.PhotoImage(base, master=root)
+        layer.configure(image=layer.photo)
+        layer.place(x=x, y=y)
+        layer.bind("<Motion>", self.stop_burst)
+        layer.bind("<ButtonPress-1>", self.stop_burst)
+        colors = ((140, 230, 255), (196, 160, 255), (255, 215, 112), (255, 144, 206), (255, 255, 255))
+
+        def frame(t):
+            # Звёзды разлетаются с разной скоростью, замедляются и гаснут.
+            sparks = Image.new("RGBA", (4*radius, 4*radius))
+            draw = ImageDraw.Draw(sparks)
+            c = 2*radius
+            u = math.sqrt(t)
+            ring = 22+118*u
+            draw.ellipse((c-ring, c-ring, c+ring, c+ring),
+                         outline=(185, 157, 255, round(220*(1-u)**4)), width=4)
+            for i in range(26):
+                angle = math.tau*i/26
+                dx, dy = math.cos(angle), math.sin(angle)
+                lag = (i%4)*.042
+                phase = max(0, (u-lag)/(1-lag))
+                distance = (104+i*43%88)*(1-(1-phase)**3)
+                cx, cy = c+dx*distance, c+dy*distance+17*phase**2
+                light = min(1, phase*5) * (1-phase**3)
+                color = colors[i%len(colors)]
+                size = (7+i*13%15)*light
+                if phase < .5:
+                    tail = 38*(1-2*phase)
+                    draw.line((cx-dx*tail, cy-dy*tail, cx, cy), (*color, round(145*light)), 3)
+                points = []
+                for j in range(8):
+                    length = size if j%2 == 0 else size*.28
+                    a = angle + phase*1.6 + j*math.pi/4
+                    points.append((cx+length*math.cos(a), cy+length*math.sin(a)))
+                draw.polygon(points, fill=(*color, round(255*light)))
+            layer.photo.paste(Image.alpha_composite(base, sparks.resize(base.size, RESAMPLE)))
+
+        transition(layer, 1.25, frame, self.stop_burst)
 
     def draw(self, event=None):
         p = self.app.palette
@@ -1041,6 +1112,7 @@ class Sheet(tk.Frame):
     """Карточка поверх размытой рабочей области, без второго системного окна."""
     def __init__(self, app, title):
         self.app = app
+        app.ai_switch.stop_burst()
         self.previous_focus = app.root.focus_get()
         self.closing = False
         self.on_decision = None
@@ -1115,7 +1187,10 @@ class Sheet(tk.Frame):
             if self.on_decision:
                 self.on_decision(accepted)
 
-        transition(self, 0.13, lambda t: self.layout(offset=14*t), finish)
+        # Сначала Tk завершает таймер карточки. Только потом удаляем её
+        # и запускаем следующий переход, чтобы не потерять его первый кадр.
+        transition(self, 0.13, lambda t: self.layout(offset=14*t),
+                   lambda: self.app.root.after_idle(finish))
 
     def destroy(self):
         if getattr(self, "_transition", None):
@@ -1175,8 +1250,8 @@ class MiaWelcome(Sheet):
         self.art.pack(pady=(4, 2))
         ttk.Label(self, text="Привет, я Мия!", style="Heading.TLabel").pack()
         ttk.Label(
-            self, text="Попробуй новый режим «ИИ». Я подберу увеличение для каждого фото "
-                       "и мягко подчеркну детали перед печатью.",
+            self, text='Попробуй новый режим "ИИ". Я подберу идеальные настройки '
+                       'для лучшего качества твоих фото. Начнем?',
             style="Note.TLabel", justify="center", wraplength=304,
         ).pack(pady=(8, 18))
         self.start = ttk.Button(self, text="Поехали!", style="Primary.TButton",
@@ -1198,7 +1273,7 @@ class MiaProgress(Sheet):
         title, note = "Мия улучшает фото", "Подготовка к печати…"
         if preview:
             if app.preview_path or app.scan_job:
-                title, note = "Мия готовит предпросмотр", "Подбираю увеличение и детализацию…"
+                title, note = "Мия готовит предпросмотр", "Хм... Думаю что можно тут сделать....."
             else:
                 title, note = "ИИ включён", "Выбери фото или папку, и я помогу с печатью."
         self.heading = ttk.Label(self, text=title, style="Heading.TLabel")
@@ -1225,7 +1300,7 @@ class MiaProgress(Sheet):
         app = self.app
         elapsed = time.monotonic() - self.started
         busy = (app.preview_job or app.scan_job) if self.preview else app.batch
-        if not busy and (elapsed >= 0.9 or (not self.preview and not app.last_report)):
+        if not busy and elapsed >= 3.0:
             super().dismiss()
 
     def refresh(self, report, batch):
@@ -1906,6 +1981,7 @@ class ConverterApp:
     def toggle_theme(self) -> None:
         if self.viewer or self.sheet or self.menu or self.cover or self.closing:
             return
+        self.ai_switch.stop_burst()
         image = window_image(self.root)
         self.dark = not self.dark
         if image is None:
@@ -2691,6 +2767,7 @@ class ConverterApp:
             self.fade_out()
 
     def destroy(self) -> None:
+        self.ai_switch.stop_burst()
         self.scan_stop.set()
         self.aux.shutdown(wait=False, cancel_futures=True)
         self.root.after_cancel(self.poll_id)

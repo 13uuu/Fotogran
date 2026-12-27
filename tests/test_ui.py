@@ -193,9 +193,13 @@ class InterfaceTests(unittest.TestCase):
         self.assertNotIn("→", app.photo_size.get())
         switch.event_generate("<Button-1>", x=200, y=18)
         self.wait_for(lambda: isinstance(app.sheet, pc.MiaProgress))
+        started = app.sheet.started
+        self.assertIsNone(switch.burst)
+        self.assertEqual(app.sheet.caption["text"], "Хм... Думаю что можно тут сделать.....")
         app.escape(None)
         self.assertFalse(app.sheet.closing)
         self.wait_for(lambda: not app.sheet)
+        self.assertGreaterEqual(time.monotonic() - started, 3.0)
         self.assertEqual(app.preview_data.size, (45, 60))
         self.assertIn("30 × 40  →  45 × 60", app.photo_size.get())
         self.assertFalse(app.output_folder().exists())
@@ -233,6 +237,7 @@ class InterfaceTests(unittest.TestCase):
         self.wait_for(lambda: not app.sheet)
         self.assertIsNone(art.timer)
         self.assertFalse(app.ai_switch.enabled)
+        self.assertIsNone(app.ai_switch.burst)
         self.assertIsNone(self.root.grab_current())
 
     def test_sticker_missing_still_allows_welcome(self):
@@ -258,6 +263,20 @@ class InterfaceTests(unittest.TestCase):
                       and app.preview_data.size == (45, 60))
         self.assertIsNone(app.batch)
         self.assertFalse(app.output_folder().exists())
+        self.assertIsNotNone(app.ai_switch.burst)
+        self.wait_for(lambda: app.ai_switch.burst is None)
+        self.assertTrue(app.ai_switch.enabled)
+
+    def test_burst_passes_click_to_switch(self):
+        self.show_app()
+        switch = self.app.ai_switch
+        switch.set(True, welcome=True)
+        self.wait_for(lambda: switch.burst and switch.burst.winfo_ismapped())
+        layer = switch.burst
+        layer.event_generate("<ButtonPress-1>", x=layer.winfo_width()//2, y=layer.winfo_height()//2)
+        self.root.update()
+        self.assertIsNone(switch.burst)
+        self.assertFalse(switch.enabled)
 
     def test_enable_before_selection_and_handle_failed_preview(self):
         self.show_app()
@@ -314,6 +333,9 @@ class InterfaceTests(unittest.TestCase):
                 self.assertIs(app.sheet.winfo_toplevel(), self.root)
                 sheet = app.sheet
                 art = self.check_sticker("thinking.webp")
+                sheet.started -= 4
+                sheet.tick()
+                self.assertFalse(sheet.closing)
                 app.ai_switch.set(False)
                 self.assertTrue(app.ai_switch.enabled)
                 app.escape(None)
