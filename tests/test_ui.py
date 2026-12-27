@@ -120,15 +120,35 @@ class InterfaceTests(unittest.TestCase):
         self.assertTrue(app.open_button.instate(["disabled"]))
 
     def test_missing_folder_shows_error_without_recreating_it(self):
+        self.show_app()
         app = self.app
         app.start_button.invoke()
         self.wait_for(lambda: app.batch is None)
         output = app.output_folder()
         output.rename(self.folder / "Перемещено")
-        with patch.object(pc.messagebox, "showerror") as warning:
-            app.open_button.invoke()
-            warning.assert_called_once()
-            self.assertIn(str(output), warning.call_args.args[1])
+        for theme in (pc.DARK, pc.LIGHT):
+            with patch.object(pc, "window_image", return_value=pc.Image.new("RGB", (1020, 710))):
+                app.open_button.invoke()
+            dialog = app.sheet
+            self.assertIsInstance(dialog, pc.Sheet)
+            self.assertIs(dialog.winfo_toplevel(), self.root)
+            self.assertEqual(dialog["background"], theme["card"])
+            self.assertIsNotNone(dialog.backdrop)
+            self.assertEqual(dialog.layer.itemcget(dialog.title, "text"), "Не удалось открыть папку")
+            panel, = dialog.winfo_children()
+            message, button = panel.winfo_children()
+            self.assertIn(str(output), message["text"])
+            self.assertEqual(button["text"], "ОК")
+            self.assertIs(self.root.grab_current(), dialog.layer)
+            if app.dark:
+                button.invoke()
+                self.wait_for(lambda: not app.sheet)
+                app.toggle_theme()
+                self.wait_for(lambda: not app.cover)
+            else:
+                app.escape(None)
+                self.wait_for(lambda: not app.sheet)
+            self.assertIsNone(self.root.grab_current())
         self.assertFalse(output.exists())
 
     def test_skipped_file_does_not_enable_open_button(self):
@@ -208,7 +228,8 @@ class InterfaceTests(unittest.TestCase):
         self.assertFalse(app.sheet.closing)
         self.wait_for(lambda: not app.sheet)
         self.assertGreaterEqual(time.monotonic() - started, 3.0)
-        self.assertEqual(app.preview_data.size, (45, 60))
+        self.assertEqual(app.preview_data.size, (30, 40))
+        self.assertTrue(app.show_ai)
         self.assertEqual(button["text"], "Показать оригинал")
         bbox = app.canvas.bbox("picture")
         with patch.object(pc.print_ai, "enhance", side_effect=AssertionError):
@@ -219,7 +240,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertIs(app.preview_data, app.ai_preview)
             self.assertIsNone(app.sheet)
             self.assertIsNone(app.preview_job)
-        self.assertIn("30 × 40  →  45 × 60", app.photo_size.get())
+        self.assertEqual(app.photo_size.get(), ".png · 30 × 40 пикс.")
         self.assertFalse(app.output_folder().exists())
         app.toggle_theme()
         self.wait_for(lambda: not app.cover)
@@ -346,7 +367,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertIsInstance(app.sheet, pc.MiaProgress)
             app.sheet.started -= 3
             self.wait_for(lambda: not app.sheet)
-            self.assertEqual(app.preview_data.size, (120, 90))
+            self.assertEqual(app.preview_data.size, (80, 60))
             self.assertEqual(enhance.call_count, 1)
             app.prev_button.invoke()
             self.wait_for(lambda: app.preview_loaded == self.source)
@@ -382,7 +403,7 @@ class InterfaceTests(unittest.TestCase):
             self.wait_for(lambda: not app.sheet)
             app.open_viewer()
             self.assertIsNone(app.viewer.job)
-            self.assertEqual(app.viewer.image.size, (2400, 150))
+            self.assertEqual(app.viewer.image.size, (1600, 100))
             self.assertEqual(enhance.call_count, 1)
             app.escape(None)
             self.wait_for(lambda: app.viewer is None)
@@ -487,7 +508,7 @@ class InterfaceTests(unittest.TestCase):
             self.wait_for(lambda: app.batch is None and app.sheet is None)
         self.assertIsNone(art.timer)
         with pc.Image.open(app.output_folder() / self.source.name) as result:
-            self.assertEqual(result.size, (45, 60))
+            self.assertEqual(result.size, (30, 40))
         self.assertEqual(app.last_report.converted, 1)
 
     def test_mia_cancellation_and_clean_return(self):

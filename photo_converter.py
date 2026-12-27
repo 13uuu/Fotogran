@@ -19,7 +19,7 @@ from itertools import count
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Event, Lock, Thread
-from tkinter import filedialog, font, messagebox, simpledialog, ttk
+from tkinter import filedialog, font, simpledialog, ttk
 
 from PIL import Image, ImageCms, ImageChops, ImageDraw, ImageFilter, ImageGrab, ImageMath, ImageOps, ImageTk, features
 
@@ -184,7 +184,7 @@ def preview_image(
         pixels, _ = prepare_pixels(original, keep_alpha=True)
         if auto:
             # Как при сохранении, оцениваем размытие в исходном разрешении.
-            pixels = print_ai.enhance(pixels, print_ai.auto_increase(size))
+            pixels = print_ai.enhance(pixels)
             pixels.thumbnail(bounds, RESAMPLE)
         return pixels, size
 
@@ -307,7 +307,7 @@ def convert_image(
         pixels, icc = prepare_pixels(image, keep_alpha=target in {"PNG", "WebP", "HEIC"})
         options = defaults.copy()
         if auto:
-            pixels = print_ai.enhance(pixels, print_ai.auto_increase(pixels.size), progress)
+            pixels = print_ai.enhance(pixels, progress)
             if target == "JPEG":
                 # Сохраняем цветовую детализацию при повторном кодировании.
                 options.update(quality=95, subsampling=0)
@@ -2217,7 +2217,7 @@ class ConverterApp:
             try:
                 selected = windows_photo_folder(self.root, initial)
             except OSError as error:
-                messagebox.showerror("Выбор папки", str(error), parent=self.root)
+                self.show_message("Не удалось выбрать папку", str(error))
                 return
         else:
             selected = FolderPicker(self, "Выберите папку с фотографиями", initial).show()
@@ -2282,12 +2282,12 @@ class ConverterApp:
         return base / DEFAULT_FOLDER
 
     def open_results(self) -> None:
-        if self.result_folder is None:
+        if self.result_folder is None or self.sheet:
             return
         try:
             open_folder(self.result_folder)
         except OSError as error:
-            messagebox.showerror("Не удалось открыть папку", str(error), parent=self.root)
+            self.show_message("Не удалось открыть папку", str(error))
 
     def update_output(self) -> None:
         self.result_folder = None
@@ -2330,11 +2330,7 @@ class ConverterApp:
         if self.original_size is None:
             return
         w, h = self.original_size
-        text = f"{self.preview_path.suffix} · {w} × {h}"
-        if self.ai_switch.enabled:
-            ow, oh = print_ai.print_size(self.original_size, print_ai.auto_increase(self.original_size))
-            text += f"  →  {ow} × {oh}"
-        self.photo_size.set(text + " пикс.")
+        self.photo_size.set(f"{self.preview_path.suffix} · {w} × {h} пикс.")
 
     @property
     def preview_data(self):
@@ -2560,7 +2556,7 @@ class ConverterApp:
             examples = [short_path(path.relative_to(batch.output), 86) for path in duplicates[:3]]
             if len(duplicates) > len(examples):
                 examples.append(f"… и ещё {len(duplicates) - len(examples)}")
-            self.confirm(
+            self.show_message(
                 "Совпадение имён",
                 f"В выбранной папке уже есть файлы {batch.format} с такими именами.\n\n"
                 + "\n".join(examples)
@@ -2577,7 +2573,7 @@ class ConverterApp:
             self.status.set("Конвертация отменена")
             self.update_controls()
             return
-        # На больших фото удерживаем в памяти только одно увеличение.
+        # В режиме ИИ обрабатываем по одному кадру для экономии памяти.
         if batch.auto and not self.sheet:
             self.root.update_idletasks()
             MiaProgress(self)
@@ -2715,19 +2711,30 @@ class ConverterApp:
         set_caption_colors(dialog, self.palette, self.dark)
         return dialog
 
-    def confirm(self, title, text, action, on_decision):
+    def show_message(self, title, text, action="ОК", on_decision=None):
         dialog = Sheet(self, title)
         dialog.on_decision = on_decision
         panel = ttk.Frame(dialog, style="Card.TFrame", padding=(16, 10, 16, 12))
         panel.pack()
+        panel.columnconfigure(0, weight=1)
+        # Длинный путь не должен вытеснить кнопку за границу окна.
+        if on_decision is None:
+            if len(text) > 320:
+                text = text[:160] + "…" + text[-159:]
+            panel.columnconfigure(0, minsize=250)
         ttk.Label(panel, text=text, style="Card.TLabel", wraplength=430,
                   justify="left").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 20))
-        cancel = ttk.Button(panel, text="Отмена", command=dialog.dismiss)
-        cancel.grid(row=1, column=0, sticky="e", padx=(0, 8))
-        panel.columnconfigure(0, weight=1)
-        ttk.Button(panel, text=action, style="Primary.TButton",
-                   command=partial(dialog.dismiss, True)).grid(row=1, column=1)
-        dialog.present(cancel)
+        accept = ttk.Button(panel, text=action, style="Primary.TButton",
+                            command=partial(dialog.dismiss, True))
+        accept.grid(row=1, column=1)
+        if on_decision is not None:
+            cancel = ttk.Button(panel, text="Отмена", command=dialog.dismiss)
+            cancel.grid(row=1, column=0, sticky="e", padx=(0, 8))
+            dialog.present(cancel)
+        else:
+            accept.configure(width=8)
+            accept.bind("<Return>", lambda event: dialog.dismiss())
+            dialog.present(accept)
 
     def updates_sheet(self):
         return Sheet(self, "Обновления Фотограни")
@@ -2794,7 +2801,7 @@ class ConverterApp:
                     self.closing = True
                     self.cancel()
 
-            self.confirm(
+            self.show_message(
                 "Закрыть конвертер?", "Завершить текущие файлы и закрыть приложение?",
                 "Закрыть", finish,
             )

@@ -1,4 +1,4 @@
-"""Мягкое увеличение фото для печати с локальной субпиксельной сетью."""
+"""Локальная коррекция деталей без изменения разрешения."""
 
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
@@ -12,17 +12,6 @@ ROOT = Path(__file__).resolve().parent
 MODEL = ROOT / "assets" / "print.sr"
 LIBRARY = ROOT / ("print_sr.dll" if os.name == "nt" else "print_sr.so")
 STRIPE_PIXELS = 256 * 1024
-
-
-def auto_increase(size):
-    """Добавляем около 1000 пикселей по длинной стороне, бережно к небольшим снимкам."""
-    return min(50, max(5, round(100_000 / max(size))))
-
-
-def print_size(size, percent):
-    if not 0 <= percent <= 50:
-        raise ValueError("Увеличение для печати должно быть от 0 до 50 %")
-    return tuple((n * (100 + percent) + 50) // 100 for n in size)
 
 
 @lru_cache(maxsize=2)
@@ -80,36 +69,64 @@ def _softness(gray):
     return min(1, max(0, (0.32 - contrast(1)/wide) / 0.18))
 
 
-def enhance(pixels, percent, progress=None):
-    if not percent:
-        return pixels
-    size = print_size(pixels.size, percent)
+def _reduce_noise(pixels, gray):
+    # Медиана высокочастотного отклика мало зависит от одиночных сильных границ.
+    if min(gray.size) < 16:
+        return pixels, gray
+    kernel = ImageFilter.Kernel((3, 3), (1, -2, 1, -2, 4, -2, 1, -2, 1), scale=3, offset=128)
+    high = gray.filter(kernel).crop((1, 1, gray.width-1, gray.height-1))
+    noise = ImageStat.Stat(high.point([abs(i-128) for i in range(256)])).median[0]
+    if noise <= 4:
+        return pixels, gray
+    # Смягчаем зерно на ровных участках. Там, где контраст выше уровня
+    # шума (волосы, трава, контуры), маска оставляет исходные пиксели.
+    low = gray.filter(ImageFilter.GaussianBlur(0.9))
+    texture = ImageChops.difference(gray, low).filter(ImageFilter.BoxBlur(3))
+    if ImageStat.Stat(texture).median[0] > 0.7 * noise:
+        return pixels, gray
+    strength = min(0.9, (noise-4)/12)
+    mask = texture.point([round(255*strength*max(0, min(1, (0.85 - v/noise)*3)))
+                          for v in range(256)])
+    if pixels.mode == "RGBA":
+        mask = ImageChops.multiply(mask, pixels.getchannel("A"))
+        smooth = pixels.convert("RGBa").filter(ImageFilter.GaussianBlur(0.9)).convert("RGBA")
+        smooth.putalpha(pixels.getchannel("A"))
+    else:
+        smooth = pixels.filter(ImageFilter.GaussianBlur(0.9))
+    return Image.composite(smooth, pixels, mask), Image.composite(low, gray, mask)
+
+
+def enhance(pixels, progress=None):
+    size = pixels.size
     gray = pixels.convert("L")
     if pixels.mode == "RGBA":
         # Скрытые цвета полностью прозрачных пикселей не должны попадать в сеть.
         gray = Image.composite(gray, Image.new("L", pixels.size, 128), pixels.getchannel("A"))
+    pixels, gray = _reduce_noise(pixels, gray)
     softness = _softness(gray)
     share = 0.6 if softness else 0.8
     detail = _details(gray, size, (lambda t: progress(share*t)) if progress else None)
     if softness:
         # Вторая сеть оценивает более широкие контуры. Обе карты совмещены
         # с сеткой итогового снимка, включая нечётные размеры.
-        scale = 1.25 + 2.0 * softness**3
+        scale = 1.15 + 1.85 * softness**4
         coarse = gray.resize(tuple(round(n/scale) for n in gray.size), Image.Resampling.LANCZOS)
         correction = _details(coarse, size, (lambda t: progress(share+0.2*t)) if progress else None,
                               deblur=True)
         # Подавляем слабые поправки и ступеньки, вызванные блоками JPEG.
-        correction = correction.filter(ImageFilter.GaussianBlur(0.56 * scale))
-        amount = min(1.0, 1.45 * softness)
+        correction = correction.filter(ImageFilter.GaussianBlur(0.38 * scale))
+        amount = min(0.9, 1.5 * softness)
         correction = correction.point([128 + round((max(0, v-136) + min(0, v-120)) * amount)
                                        for v in range(256)])
         detail = ImageChops.add(detail, correction, offset=-128)
         del correction, coarse
     del gray
-    result = pixels.resize(size, Image.Resampling.LANCZOS)
-    # Сдерживаем ореолы на резких границах. Для малых увеличений эффект слабее.
-    gain = min(0.85, 0.45 + percent / 60)
-    limit = 16 + round(8 * softness)
+    result = pixels.copy()
+    del pixels
+    # На резких фото ограничиваем вмешательство. Нечёткие получают
+    # более сильную коррекцию, но с ограничением ореолов у контуров.
+    gain = 0.35 + 0.8 * softness
+    limit = 6 + round(24 * softness)
     values = [128 + max(-limit, min(limit, round((v-128)*gain/4))) for v in range(256)]
     w, h = size
     rows = max(1, STRIPE_PIXELS // w)
