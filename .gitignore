@@ -16,3 +16,4 @@ dist/
 *.dll
 .DS_Store
 Thumbs.db
+/print_sr.so

@@ -716,7 +716,7 @@ class Batch:
     detail_progress: float = 0.0
 
     def set_detail_progress(self, fraction):
-        # У ИИ один рабочий поток. Tk опрашивает его, не создавая событий
+        # В режиме ИИ обрабатываем один файл за раз. Tk опрашивает его, не создавая событий
         # и не копируя изображения в поток интерфейса.
         self.detail_progress = fraction
 

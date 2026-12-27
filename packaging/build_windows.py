@@ -18,6 +18,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))
 from photo_converter import APP_ID, APP_VERSION, ICON_SIZES, make_app_icon
 from fotogran_updates import version_parts
+from tools.build_sr import build_windows
 
 RELEASES = "https://github.com/13uuu/Fotogran/releases/download"
 BASE = (
@@ -76,9 +77,10 @@ def build(work: Path, sevenzip: str) -> None:
     converter.parent.rename(runtime)
     for filename in ["photo_converter.py", "fotogran_updates.py", "print_ai.py"]:
         shutil.copyfile(ROOT / filename, runtime / filename)
+    build_windows(runtime)
     assets = runtime / "assets"
     assets.mkdir()
-    for name in ("print.lut", "thinking.webp", "welcome.webp"):
+    for name in ("print.sr", "thinking.webp", "welcome.webp"):
         shutil.copyfile(ROOT / "assets" / name, assets / name)
     shutil.copyfile(HERE / "start.py", runtime / "start.py")
     for image in ["modern-header.bmp", "modern-wizard.bmp"]:

@@ -58,7 +58,7 @@
 
 При первом запуске после установки 2.1.5 Мия предложит попробовать режим. Кнопка «Поехали!» включает его до конца текущего сеанса или до ручного отключения.
 
-Обработка выполняется локально. Небольшая обученная модель мягко уточняет яркость деталей после увеличения. Утраченные черты лица или нечитаемый текст так восстановить нельзя.
+Обработка выполняется локально. Компактная свёрточная сеть по соседним пикселям предсказывает мелкие детали на сетке двойного разрешения. Программа мягко добавляет их к увеличенной копии. Для работы хватает процессора, интернет и отдельная видеокарта не нужны. Утраченные черты лица или нечитаемый текст так восстановить нельзя.
 
 ![Мия во время обработки](docs/images/mia-2.1.5.png)
 
@@ -104,14 +104,16 @@ python -m venv .venv
 В Windows (PowerShell):
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt ziglang==0.14.1
+.\.venv\Scripts\python.exe tools/build_sr.py
 .\.venv\Scripts\python.exe photo_converter.py
 ```
 
-В Linux (при установленном Tkinter, например пакете python3-tk в Debian/Ubuntu):
+Для Linux нужны Tkinter и компилятор C (например, пакеты python3-tk и gcc в Debian/Ubuntu).
 
 ```bash
 .venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python tools/build_sr.py
 .venv/bin/python photo_converter.py
 ```
 
