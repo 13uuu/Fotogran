@@ -16,12 +16,13 @@ STRIPE_PIXELS = 256 * 1024
 
 @lru_cache(maxsize=2)
 def _model(deblur=False):
-    weights = ctypes.c_float * 1428
+    weights = ctypes.c_float * (7460 if deblur else 1377)
     path = MODEL.with_name("deblur.sr") if deblur else MODEL
     data = path.read_bytes()
     if len(data) != ctypes.sizeof(weights):
         raise ValueError("Повреждена модель для печати")
-    predict = ctypes.CDLL(str(LIBRARY)).predict
+    library = ctypes.CDLL(str(LIBRARY))
+    predict = library.restore if deblur else library.refine
     predict.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_char_p,
                         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
                         ctypes.c_size_t, ctypes.c_void_p]
@@ -34,7 +35,7 @@ def _details(gray, size, progress, *, deblur=False):
     w, h = gray.size
     rows = max(1, STRIPE_PIXELS // w)
     src = gray.tobytes()
-    dst = bytearray(4*w*h)
+    dst = bytearray((4 if deblur else 1)*w*h)
     buf = (ctypes.c_ubyte * len(dst)).from_buffer(dst)
 
     def stripe(top):
@@ -42,12 +43,14 @@ def _details(gray, size, progress, *, deblur=False):
         predict(weights, src, w, h, top, bottom, buf)
         return bottom
 
-    # CDLL освобождает GIL. Для каждого пикселя доступно полное окружение 5×5.
+    # CDLL освобождает GIL. Для каждого пикселя доступно полное окружение.
     workers = min(4, os.cpu_count() or 1)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for bottom in pool.map(stripe, range(0, h, rows)):
             if progress:
                 progress(bottom / h)
+    if not deblur:
+        return Image.frombuffer("L", gray.size, dst, "raw", "L", 0, 1)
     detail = Image.frombuffer("L", (2*w, 2*h), dst, "raw", "L", 0, 1)
     return detail.resize(size, Image.Resampling.LANCZOS)
 
@@ -72,18 +75,24 @@ def _softness(gray):
 def _reduce_noise(pixels, gray):
     # Медиана высокочастотного отклика мало зависит от одиночных сильных границ.
     if min(gray.size) < 16:
-        return pixels, gray
+        return pixels, gray, False
     kernel = ImageFilter.Kernel((3, 3), (1, -2, 1, -2, 4, -2, 1, -2, 1), scale=3, offset=128)
     high = gray.filter(kernel).crop((1, 1, gray.width-1, gray.height-1))
     noise = ImageStat.Stat(high.point([abs(i-128) for i in range(256)])).median[0]
-    if noise <= 4:
-        return pixels, gray
+    if noise < 2:
+        return pixels, gray, False
     # Смягчаем зерно на ровных участках. Там, где контраст выше уровня
     # шума (волосы, трава, контуры), маска оставляет исходные пиксели.
     low = gray.filter(ImageFilter.GaussianBlur(0.9))
     texture = ImageChops.difference(gray, low).filter(ImageFilter.BoxBlur(3))
-    if ImageStat.Stat(texture).median[0] > 0.7 * noise:
-        return pixels, gray
+    level = ImageStat.Stat(texture).median[0]
+    # JPEG срезает высокие частоты, но равномерное зерно остаётся видно.
+    if noise <= 4 and level >= 3:
+        hist = texture.histogram()
+        if sum(hist[level-1:level+2]) > 0.7 * gray.width * gray.height:
+            noise = 2 * level + 4
+    if noise <= 4 or level > 0.7 * noise:
+        return pixels, gray, False
     strength = min(0.9, (noise-4)/12)
     mask = texture.point([round(255*strength*max(0, min(1, (0.85 - v/noise)*3)))
                           for v in range(256)])
@@ -93,7 +102,7 @@ def _reduce_noise(pixels, gray):
         smooth.putalpha(pixels.getchannel("A"))
     else:
         smooth = pixels.filter(ImageFilter.GaussianBlur(0.9))
-    return Image.composite(smooth, pixels, mask), Image.composite(low, gray, mask)
+    return Image.composite(smooth, pixels, mask), Image.composite(low, gray, mask), True
 
 
 def enhance(pixels, progress=None):
@@ -102,32 +111,34 @@ def enhance(pixels, progress=None):
     if pixels.mode == "RGBA":
         # Скрытые цвета полностью прозрачных пикселей не должны попадать в сеть.
         gray = Image.composite(gray, Image.new("L", pixels.size, 128), pixels.getchannel("A"))
-    pixels, gray = _reduce_noise(pixels, gray)
-    softness = _softness(gray)
-    share = 0.6 if softness else 0.8
-    detail = _details(gray, size, (lambda t: progress(share*t)) if progress else None)
-    if softness:
-        # Вторая сеть оценивает более широкие контуры. Обе карты совмещены
-        # с сеткой итогового снимка, включая нечётные размеры.
-        scale = 1.15 + 1.85 * softness**4
-        coarse = gray.resize(tuple(round(n/scale) for n in gray.size), Image.Resampling.LANCZOS)
-        correction = _details(coarse, size, (lambda t: progress(share+0.2*t)) if progress else None,
-                              deblur=True)
-        # Подавляем слабые поправки и ступеньки, вызванные блоками JPEG.
-        correction = correction.filter(ImageFilter.GaussianBlur(0.38 * scale))
-        amount = min(0.9, 1.5 * softness)
-        correction = correction.point([128 + round((max(0, v-136) + min(0, v-120)) * amount)
-                                       for v in range(256)])
-        detail = ImageChops.add(detail, correction, offset=-128)
-        del correction, coarse
+    pixels, gray, denoised = _reduce_noise(pixels, gray)
+    # Шум и резкие фрагменты могут скрыть размытие в исходном масштабе.
+    # На крупных контурах оцениваем его повторно и подбираем шаг сети.
+    fine = _softness(gray)
+    medium = _softness(gray.reduce(2))
+    strength = max(fine, min(1, (medium-0.22)*2))
+    report = (lambda t: progress(0.8*t)) if progress else None
+    if strength > 0.24:
+        # При обучении радиус размытия составляет около одного шага сети.
+        wide = _softness(gray.reduce(4)) if medium else 0
+        scale = 1.15 + 1.8 * medium + 5.25 * wide**2
+        coarse = gray.resize(tuple(round(n/scale) for n in size), Image.Resampling.LANCZOS)
+        detail = _details(coarse, size, report, deblur=True)
+        del coarse
+        detail = detail.filter(ImageFilter.GaussianBlur(0.2 * scale))
+        gain = min(0.69, 0.9 * strength)
+        limit = 6 + round(42 * strength)
+    else:
+        detail = _details(gray, size, report)
+        # Маленькие снимки требуют более выраженного микроконтраста при печати.
+        # После шумоподавления не усиливаем остаточное зерно.
+        small = min(1, max(0, (1800 - max(size))/900))
+        gain = 0.04 if denoised else 0.10 + 0.14 * small
+        limit = 6 + round(12 * small)
     del gray
     result = pixels.copy()
     del pixels
-    # На резких фото ограничиваем вмешательство. Нечёткие получают
-    # более сильную коррекцию, но с ограничением ореолов у контуров.
-    gain = 0.35 + 0.8 * softness
-    limit = 6 + round(24 * softness)
-    values = [128 + max(-limit, min(limit, round((v-128)*gain/4))) for v in range(256)]
+    values = [128 + max(-limit, min(limit, round((v-128)*gain))) for v in range(256)]
     w, h = size
     rows = max(1, STRIPE_PIXELS // w)
     for top in range(0, h, rows):

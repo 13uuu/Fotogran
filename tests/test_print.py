@@ -97,11 +97,44 @@ class PrintTests(unittest.TestCase):
         self.assertEqual(restored.getchannel("A").tobytes(), image.getchannel("A").tobytes())
         self.assertLess(ImageStat.Stat(restored).stddev[0], ImageStat.Stat(image).stddev[0]*0.75)
 
-    def test_blurred_jpeg_recovers_detail_and_matches_saved_png(self):
+    def test_small_jpeg_with_sharp_and_soft_regions(self):
+        reference = Image.new("RGB", (800, 600), "#393650")
+        draw = ImageDraw.Draw(reference)
+        for x in range(-300, 800, 16):
+            draw.line((x, 0, x+300, 600), fill="#b0aacb", width=6)
+        draw.rectangle((0, 0, 800, 105), fill="#141421")
+        for x in range(0, 800, 9):
+            draw.line((x, 0, x+20, 105), fill="#ccd9f1", width=3)
+        photo = reference.filter(ImageFilter.GaussianBlur(0.65))
+        photo.paste(reference.crop((0, 0, 800, 105)))
+        path = self.folder / "small.jpg"
+        photo.save(path, quality=85)
+        original, _ = pc.preview_image(path)
+        preview, _ = pc.preview_image(path, auto=True)
+        self.assertEqual(preview.size, (800, 600))
+        self.assertLess(self.error(reference, preview), self.error(reference, original)*0.90)
+
+    def test_small_flat_blocks_are_not_accentuated(self):
+        image = Image.new("RGB", (200, 150), "#888888")
+        draw = ImageDraw.Draw(image)
+        for x in range(0, 200, 16):
+            draw.rectangle((x, 0, x+7, 149), fill="#8e8e8e")
+        self.assertLessEqual(self.error(image, print_ai.enhance(image)), 1)
+
+    @staticmethod
+    def error(reference, image):
+        return sum(ImageStat.Stat(ImageChops.difference(reference, image)).rms)
+
+    @staticmethod
+    def pattern():
         reference = Image.new("RGB", (450, 300), "#c7a19a")
         draw = ImageDraw.Draw(reference)
         for x in range(5, 400, 60):
             draw.ellipse((x, 30, x+44, 268), fill="#492d30")
+        return reference
+
+    def test_blurred_jpeg_recovers_detail_and_matches_saved_png(self):
+        reference = self.pattern()
         source = self.folder / "soft.jpg"
         reference.filter(
             ImageFilter.GaussianBlur(2.4)).save(source, quality=75)
@@ -111,11 +144,24 @@ class PrintTests(unittest.TestCase):
         with Image.open(path) as result:
             self.assertEqual(preview.tobytes(), result.tobytes())
 
-        def error(image):
-            return sum(ImageStat.Stat(ImageChops.difference(reference, image)).rms)
-
-        self.assertLess(error(preview), error(previous)*0.95)
+        self.assertLess(self.error(reference, preview), self.error(reference, previous)*0.95)
         self.assertEqual(print_ai._softness(reference.convert("L")), 0)
+
+    def test_heavy_blur_and_noisy_jpeg(self):
+        reference = self.pattern()
+        for radius, noise in ((7, 0), (2.5, 14)):
+            with self.subTest(radius=radius):
+                image = reference.filter(ImageFilter.GaussianBlur(radius))
+                if noise:
+                    rng = random.Random(42)
+                    grain = bytes(round(rng.gauss(128, noise)) for _ in range(len(image.tobytes())))
+                    image = ImageChops.add(image, Image.frombytes("RGB", image.size, grain), offset=-128)
+                path = self.folder / "soft.jpg"
+                image.save(path, quality=70)
+                original, _ = pc.preview_image(path)
+                result, _ = pc.preview_image(path, auto=True)
+                self.assertEqual(result.size, reference.size)
+                self.assertLess(self.error(reference, result), self.error(reference, original)*0.88)
 
     def test_tiny_images_and_hidden_colors(self):
         for size in ((1, 1), (1, 10), (7, 1), (2, 2)):
@@ -136,6 +182,9 @@ class PrintTests(unittest.TestCase):
         with patch.object(print_ai, "MODEL", path):
             with self.assertRaisesRegex(ValueError, "модель"):
                 print_ai._model.__wrapped__()
+            (self.folder / "deblur.sr").write_bytes(print_ai.MODEL.read_bytes())
+            with self.assertRaisesRegex(ValueError, "модель"):
+                print_ai._model.__wrapped__(True)
 
     def test_jpeg_in_place_keeps_original_and_orientation(self):
         path = self.folder / "Портрет.jpg"

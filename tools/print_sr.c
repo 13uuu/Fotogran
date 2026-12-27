@@ -1,52 +1,84 @@
-/* Single-channel subpixel CNN. Row-major weights from tools/train_print.py. */
+/* Single-channel residual CNN. Row-major weights from tools/train_print.py. */
 #include <stddef.h>
-
-typedef struct {
-    float w1[25][32], b1[32];
-    float w2[32][16], b2[16];
-    float w3[16][4], b3[4];
-} Model;
 
 static inline float relu(float x) { return x > 0 ? x : 0; }
 
-static inline size_t edge(size_t pos, size_t length) {
-    return pos < 2 ? 0 : (pos - 2 < length ? pos - 2 : length - 1);
+static inline float clamp(float x, float limit) {
+    return x < -limit ? -limit : (x > limit ? limit : x);
 }
 
-#ifdef _WIN32
-__declspec(dllexport)
-#endif
-void predict(const Model *m, const unsigned char *src, size_t width, size_t height,
-             size_t top, size_t bottom, unsigned char *dst) {
-    /* Workers read the same input but write disjoint rows of the 2x detail map. */
+static inline size_t edge(size_t pos, size_t length, int radius) {
+    if (pos < (size_t)radius) return 0;
+    pos -= radius;
+    return pos < length ? pos : length - 1;
+}
+
+static inline void forward(const float *w1, const unsigned char *src, size_t width,
+                           size_t height, size_t top, size_t bottom, unsigned char *dst,
+                           int side, int first, int second, int factor) {
+    const int outputs = factor*factor;
+    const int radius = side / 2;
+    const float *b1 = w1 + side*side*first, *w2 = b1 + first;
+    const float *b2 = w2 + first*second, *w3 = b2 + second;
+    const float *b3 = w3 + second*outputs;
+
+    /* Workers read the same input but write disjoint rows of the detail map. */
     for (size_t y = top; y < bottom; ++y) {
-        const unsigned char *line[5];
-        for (int i = 0; i < 5; ++i) line[i] = src + edge(y + i, height) * width;
+        const unsigned char *line[9];
+        for (int i = 0; i < side; ++i) line[i] = src + edge(y + i, height, radius) * width;
         for (size_t x = 0; x < width; ++x) {
-            float a[32], b[16], out[4];
-            for (int j = 0; j < 32; ++j) a[j] = m->b1[j];
-            const int center = line[2][x];
-            for (int i = 0; i < 25; ++i) {
-                int sample = line[i / 5][edge(x + i % 5, width)];
+            float a[64], b[32], out[4];
+            for (int j = 0; j < first; ++j) a[j] = b1[j];
+            const int center = line[radius][x];
+            int low = center, high = center, sum = 0;
+            for (int i = 0; i < side*side; ++i) {
+                int sample = line[i / side][edge(x + i % side, width, radius)];
+                if (sample < low) low = sample;
+                if (sample > high) high = sample;
+                sum += sample;
                 float input = (sample - center) * (1.f / 48);
-                for (int j = 0; j < 32; ++j) a[j] += input * m->w1[i][j];
+                for (int j = 0; j < first; ++j) a[j] += input * w1[i*first+j];
             }
-            for (int j = 0; j < 16; ++j) b[j] = m->b2[j];
-            for (int i = 0; i < 32; ++i) {
+            for (int j = 0; j < second; ++j) b[j] = b2[j];
+            for (int i = 0; i < first; ++i) {
                 float value = relu(a[i]);
-                for (int j = 0; j < 16; ++j) b[j] += value * m->w2[i][j];
+                for (int j = 0; j < second; ++j) b[j] += value * w2[i*second+j];
             }
-            for (int j = 0; j < 4; ++j) out[j] = m->b3[j];
-            for (int i = 0; i < 16; ++i) {
+            for (int j = 0; j < outputs; ++j) out[j] = b3[j];
+            for (int i = 0; i < second; ++i) {
                 float value = relu(b[i]);
-                for (int j = 0; j < 4; ++j) out[j] += value * m->w3[i][j];
+                for (int j = 0; j < outputs; ++j) out[j] += value * w3[i*outputs+j];
             }
-            /* Four samples per brightness level, midpoint 128. Pixel shuffle. */
-            for (int j = 0; j < 4; ++j) {
-                float v = 128.5f + 48.f * out[j];
-                dst[(2*y + j/2) * (2*width) + 2*x + j%2] =
+            /* Keep local extrema from acquiring a second, brighter outline. */
+            int margin = high - center < center - low ? high - center : center - low;
+            float limit = (factor == 1 ? 20 : 10) + 3*margin;
+            for (int j = 0; j < outputs; ++j) {
+                float delta = 48.f * out[j];
+                if (factor == 1) {
+                    delta += clamp(center - sum / 25.f, 20.f);
+                    /* Avoid emphasizing JPEG blocks on nearly flat surfaces. */
+                    if (high - low < 32) delta *= (high - low) / 32.f;
+                }
+                float v = 128.5f + clamp(delta, limit);
+                dst[(factor*y + j/factor) * (factor*width) + factor*x + j%factor] =
                     v > 0 ? (v < 255 ? (unsigned char)v : 255) : 0;
             }
         }
     }
+}
+
+#ifdef _WIN32
+#define EXPORT __declspec(dllexport)
+#else
+#define EXPORT
+#endif
+
+EXPORT void refine(const float *weights, const unsigned char *src, size_t width,
+                    size_t height, size_t top, size_t bottom, unsigned char *dst) {
+    forward(weights, src, width, height, top, bottom, dst, 5, 32, 16, 1);
+}
+
+EXPORT void restore(const float *weights, const unsigned char *src, size_t width,
+                    size_t height, size_t top, size_t bottom, unsigned char *dst) {
+    forward(weights, src, width, height, top, bottom, dst, 9, 64, 32, 2);
 }
