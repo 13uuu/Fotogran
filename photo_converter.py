@@ -169,7 +169,8 @@ def scan_folder(
 
 
 def preview_image(
-    path: Path, bounds: tuple[int, int] = (1400, 1000), auto: bool = False
+    path: Path, bounds: tuple[int, int] = (1400, 1000), auto: bool = False,
+    *, ready: Event | None = None,
 ) -> tuple[Image.Image, tuple[int, int]]:
     with Image.open(path) as original:
         orientation = original.getexif().get(274)
@@ -181,6 +182,8 @@ def preview_image(
         original.thumbnail(bounds, RESAMPLE)
         pixels, _ = prepare_pixels(original, keep_alpha=True)
         if auto:
+            if ready is not None:
+                ready.set()
             pixels = print_ai.enhance(pixels, print_ai.auto_increase(size))
         return pixels, size
 
@@ -899,6 +902,7 @@ class AISwitch(tk.Canvas):
         self.stop_burst()
         self.enabled = enabled
         start = self.position
+        selected = app.preview_path
 
         def slide(t):
             self.position = start + (int(enabled)-start)*t
@@ -907,13 +911,10 @@ class AISwitch(tk.Canvas):
         def apply():
             if app.closing:
                 return
-            if enabled and not (app.sheet or app.batch or app.viewer or app.cover or app.menu):
-                if welcome:
-                    self.sparkle()
-                else:
-                    MiaProgress(app, preview=True)
-            if app.preview_path:
-                app.update_preview()
+            if enabled and welcome and not (app.sheet or app.batch or app.viewer or app.cover or app.menu):
+                self.sparkle()
+            if selected and selected == app.preview_path:
+                app.update_preview(show_mia=not welcome)
 
         transition(self, 0.16, slide, apply)
 
@@ -1272,10 +1273,7 @@ class MiaProgress(Sheet):
         self.started = time.monotonic()
         title, note = "Мия улучшает фото", "Подготовка к печати…"
         if preview:
-            if app.preview_path or app.scan_job:
-                title, note = "Мия готовит предпросмотр", "Хм... Думаю что можно тут сделать....."
-            else:
-                title, note = "ИИ включён", "Выбери фото или папку, и я помогу с печатью."
+            title, note = "Мия готовит предпросмотр", "Хм... Думаю что можно тут сделать....."
         self.heading = ttk.Label(self, text=title, style="Heading.TLabel")
         self.heading.pack()
         self.caption = ttk.Label(self, text=note, style="Note.TLabel", justify="center", wraplength=320)
@@ -1299,7 +1297,7 @@ class MiaProgress(Sheet):
             return
         app = self.app
         elapsed = time.monotonic() - self.started
-        busy = (app.preview_job or app.scan_job) if self.preview else app.batch
+        busy = app.preview_job if self.preview else app.batch
         if not busy and elapsed >= 3.0:
             super().dismiss()
 
@@ -1751,6 +1749,8 @@ class ConverterApp:
         self.scan_stop = Event()
         self.scan_job: Future | None = None
         self.preview_job: tuple[Path, Future] | None = None
+        self.preview_ready: Event | None = None
+        self.last_mia_path: Path | None = None
         self.preview_path: Path | None = None
         self.preview_loaded: Path | None = None
         self.original_size = None
@@ -2248,12 +2248,11 @@ class ConverterApp:
 
     def choose_source(self, source: Path, is_folder: bool) -> None:
         self.source = source
+        self.last_mia_path = None
         self.source_is_folder = is_folder
         self.source_text.set(self.panel_path(source))
         self.from_format.set(AUTO if is_folder else EXTENSION_FORMAT.get(source.suffix.lower(), AUTO))
         self.update_output()
-        if self.ai_switch.enabled and (self.scan_job or self.preview_job) and not self.sheet:
-            MiaProgress(self, preview=True)
 
     def pick_output(self) -> None:
         output = self.output_folder()
@@ -2337,7 +2336,7 @@ class ConverterApp:
             text += f"  →  {ow} × {oh}"
         self.photo_size.set(text + " пикс.")
 
-    def update_preview(self) -> None:
+    def update_preview(self, *, show_mia=True) -> None:
         self.original_size = None
         self.preview_data = None
         self.preview_loaded = None
@@ -2357,9 +2356,17 @@ class ConverterApp:
         if self.preview_job is not None:
             self.preview_job[1].cancel()
             self.preview_job = None
+        # Сигнал принадлежит только текущему кадру. Старое задание после
+        # перелистывания не сможет открыть карточку поверх другой фотографии.
+        self.preview_ready = None
+        auto = self.ai_switch.enabled
+        if not auto or (not self.preview_path and not self.scan_job):
+            self.last_mia_path = None
         if self.preview_path is not None:
+            if auto and show_mia and self.preview_path != self.last_mia_path:
+                self.preview_ready = Event()
             self.preview_job = self.preview_path, self.aux.submit(
-                preview_image, self.preview_path, auto=self.ai_switch.enabled,
+                preview_image, self.preview_path, auto=auto, ready=self.preview_ready,
             )
         self.draw_preview()
 
@@ -2492,6 +2499,7 @@ class ConverterApp:
         base = self.source if self.source_is_folder else self.source.parent
         files = tuple(self.files)
         target = self.to_format.get()
+        self.preview_ready = None
         self.batch = Batch(files, base, output, target, tuple(self.scan_errors), self.ai_switch.enabled)
         if self.batch.auto:
             MiaProgress(self)
@@ -2643,12 +2651,21 @@ class ConverterApp:
                     self.preview_data, size = job.result()
                     self.original_size = size
                 except Exception:
+                    self.preview_ready = None
+                    self.last_mia_path = None
                     self.preview_text = "Не удалось открыть изображение"
                     if pillow_heif is None and EXTENSION_FORMAT.get(path.suffix.lower()) == "HEIC":
                         self.preview_text = "Для открытия HEIC установите pillow-heif"
                 else:
                     self.update_dimensions()
                 self.draw_preview(reveal=True)
+        # Файл успешно прочитан, можно показать Мию даже для очень быстрого улучшения.
+        if (self.preview_ready is not None and self.preview_ready.is_set()
+                and not (self.sheet or self.menu or self.cover or self.viewer)):
+            self.preview_ready = None
+            if self.ai_switch.enabled and not self.batch and not self.closing:
+                self.last_mia_path = self.preview_path
+                MiaProgress(self, preview=True)
         # Win32 вызывает обработчик команд изнутри Tk. Обращаться к Tk
         # безопасно только после возврата в основной цикл событий.
         if self.minimize_requested and not self.closing:

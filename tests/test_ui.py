@@ -278,19 +278,93 @@ class InterfaceTests(unittest.TestCase):
         self.assertIsNone(switch.burst)
         self.assertFalse(switch.enabled)
 
-    def test_enable_before_selection_and_handle_failed_preview(self):
+    def test_ai_waits_for_a_readable_photo(self):
         self.show_app()
         app = self.app
+        empty = self.folder / "empty"
+        empty.mkdir()
+        app.choose_source(empty, True)
+        self.wait_for(lambda: app.scan_job is None)
+        app.ai_switch.set(True)
+        self.wait_for(lambda: not app.ai_switch._transition)
+        self.assertTrue(app.ai_switch.enabled)
+        self.assertIsNone(app.sheet)
+        self.assertIsNone(app.preview_job)
+        app.choose_source(empty, True)
+        self.assertIsNone(app.sheet)
+        self.wait_for(lambda: app.scan_job is None)
+        self.assertIsNone(app.sheet)
+        broken = self.folder / "broken.jpg"
+        broken.write_bytes(b"not a photo")
+        app.choose_source(broken, False)
+        self.wait_for(lambda: app.preview_job is None)
+        self.assertIsNone(app.sheet)
+        self.assertIn("Не удалось", app.preview_text)
+        self.assertIsNone(self.root.grab_current())
+        app.choose_source(self.source, False)
+        self.wait_for(lambda: app.preview_loaded == self.source)
+        self.assertIsInstance(app.sheet, pc.MiaProgress)
+        self.assertEqual(app.preview_data.size, (45, 60))
+
+    def test_folder_enhances_each_selected_preview_only(self):
+        self.show_app()
+        app = self.app
+        other = self.folder / "я.png"
+        pc.Image.new("RGB", (80, 60), "red").save(other)
         app.files.clear()
         app.update_preview()
         app.ai_switch.set(True)
-        self.wait_for(lambda: isinstance(app.sheet, pc.MiaProgress))
-        self.wait_for(lambda: not app.sheet)
-        app.choose_source(self.folder / "missing.jpg", False)
-        self.assertIsInstance(app.sheet, pc.MiaProgress)
-        self.wait_for(lambda: not app.sheet)
-        self.assertIn("Не удалось", app.preview_text)
-        self.assertIsNone(self.root.grab_current())
+        self.wait_for(lambda: not app.ai_switch._transition)
+        with patch.object(pc.print_ai, "enhance", wraps=pc.print_ai.enhance) as enhance:
+            app.choose_source(self.folder, True)
+            self.assertIsNone(app.sheet)
+            for count, (path, size) in enumerate(((self.source, (45, 60)), (other, (120, 90)),
+                                                  (self.source, (45, 60))), 1):
+                if count > 1:
+                    (app.next_button if count == 2 else app.prev_button).invoke()
+                self.wait_for(lambda: app.preview_loaded == path)
+                self.assertIsInstance(app.sheet, pc.MiaProgress)
+                self.assertEqual(app.preview_data.size, size)
+                self.assertEqual(enhance.call_count, count)
+                app.sheet.started -= 3
+                self.wait_for(lambda: app.sheet is None)
+            self.assertFalse(app.output_folder().exists())
+            app.reset_output()
+            self.wait_for(lambda: app.scan_job is None and app.preview_job is None)
+            self.assertIsNone(app.sheet)
+            app.ai_switch.set(False)
+            self.wait_for(lambda: not app.ai_switch._transition and not app.preview_job)
+            app.next_button.invoke()
+            self.wait_for(lambda: app.preview_loaded == other)
+            self.assertEqual(app.preview_data.size, (80, 60))
+            self.assertIsNone(app.sheet)
+
+    def test_stale_preview_cannot_open_mia(self):
+        self.show_app()
+        app = self.app
+        entered, finish = Event(), Event()
+        decode = pc.preview_image
+
+        def slow(*args, **kwargs):
+            entered.set()
+            finish.wait(5)
+            return decode(*args, **kwargs)
+
+        with patch.object(pc, "preview_image", side_effect=slow):
+            app.ai_switch.set(True)
+            try:
+                self.wait_for(entered.is_set)
+                self.assertIsNone(app.sheet)
+                old_job = app.preview_job[1]
+                app.files.clear()
+                app.update_preview()
+            finally:
+                finish.set()
+            self.wait_for(old_job.done)
+            poll = app.poll_id
+            self.wait_for(lambda: app.poll_id != poll)
+            self.assertIsNone(app.sheet)
+            self.assertIsNone(app.preview_data)
 
     def test_ai_waits_for_duplicate_confirmation_and_shows_mia_again(self):
         self.show_app()
