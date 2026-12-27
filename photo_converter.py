@@ -1786,7 +1786,7 @@ class ConverterApp:
 
         self.from_format = tk.StringVar(value=AUTO)
         self.to_format = tk.StringVar(value="JPEG")
-        self.source_text = tk.StringVar(value="Файл или папка не выбраны")
+        self.source_text = tk.StringVar(value="Фото или папка не выбраны")
         self.output_text = tk.StringVar(value="Папка «Конвертация» рядом\nс исходниками")
         self.status = tk.StringVar(value="Выберите фотографии для конвертации")
         self.summary = tk.StringVar()
@@ -1860,8 +1860,8 @@ class ConverterApp:
         ttk.Label(controls, text="Источник", style="Heading.TLabel").grid(sticky="w")
         buttons = ttk.Frame(controls, style="Card.TFrame")
         buttons.grid(row=1, column=0, sticky="ew", pady=(8, 0))
-        buttons.columnconfigure((0, 1), weight=1, uniform="source")
-        self.file_button = ttk.Button(buttons, text="Выбрать файл", command=self.pick_file)
+        buttons.columnconfigure((0, 1), weight=1)
+        self.file_button = ttk.Button(buttons, text="Выбрать одно фото", command=self.pick_file)
         self.file_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self.folder_button = ttk.Button(buttons, text="Выбрать папку", command=self.pick_folder)
         self.folder_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
@@ -2278,8 +2278,9 @@ class ConverterApp:
         self.update_output()
 
     def pick_output(self) -> None:
-        output = self.output_folder()
-        initial = output if output is not None and output.is_dir() else self.source_directory()
+        initial = self.explicit_output
+        if initial is None or not initial.is_dir():
+            initial = self.source_directory()
         if sys.platform == "win32":
             folder = filedialog.askdirectory(
                 parent=self.root, title="Папка сохранения", initialdir=str(initial),
@@ -2297,12 +2298,9 @@ class ConverterApp:
         self.update_output()
 
     def output_folder(self) -> Path | None:
-        if self.explicit_output is not None:
-            return self.explicit_output
-        if self.source is None:
+        if self.explicit_output is None and self.source is None:
             return None
-        base = self.source if self.source_is_folder else self.source.parent
-        return base / DEFAULT_FOLDER
+        return (self.explicit_output or self.source_directory()) / DEFAULT_FOLDER
 
     def open_results(self) -> None:
         if self.result_folder is None or self.sheet:
@@ -2399,7 +2397,7 @@ class ConverterApp:
         elif self.source is not None:
             self.preview_text = "Нет фотографий для просмотра"
         else:
-            self.preview_text = "Выберите файл или папку"
+            self.preview_text = "Выберите одно фото или папку"
         # Отменяем устаревшие кадры и запускаем декодирование без ожидания опроса.
         if self.preview_job is not None:
             self.preview_job[1].cancel()
@@ -2602,7 +2600,7 @@ class ConverterApp:
             examples = [short_path(path.relative_to(batch.output), 86) for path in duplicates[:3]]
             if len(duplicates) > len(examples):
                 examples.append(f"… и ещё {len(duplicates) - len(examples)}")
-            messages.append(f"В выбранной папке уже есть файлы {batch.format} с такими именами.\n"
+            messages.append(f"В папке «{DEFAULT_FOLDER}» уже есть файлы {batch.format} с такими именами.\n"
                             + "\n".join(examples))
             messages.append("Если имя занято, новая копия получит номер.")
             action = "Создать копии"

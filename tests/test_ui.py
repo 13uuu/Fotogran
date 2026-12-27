@@ -64,6 +64,7 @@ class InterfaceTests(unittest.TestCase):
         app = self.app
         destination = self.folder / "Папка для фото"
         destination.mkdir()
+        results = destination / "Конвертация"
         with patch.object(pc.sys, "platform", "win32"), \
                 patch.object(pc, "FolderPicker") as custom, \
                 patch.object(pc.filedialog, "askdirectory", side_effect=[str(destination), ""]) as pick:
@@ -72,15 +73,22 @@ class InterfaceTests(unittest.TestCase):
                 parent=self.root, title="Папка сохранения", initialdir=str(self.folder), mustexist=True
             )
             self.wait_for(lambda: app.scan_job is None)
-            self.assertEqual(app.output_folder(), destination)
+            self.assertEqual(app.output_folder(), results)
+            self.assertEqual(app.output_text.get(), app.panel_path(results))
+            self.assertFalse(results.exists())
             app.out_button.invoke()
             self.assertEqual(pick.call_args.kwargs["initialdir"], str(destination))
-            self.assertEqual(app.output_folder(), destination)
+            self.assertEqual(app.output_folder(), results)
             custom.assert_not_called()
         app.start_button.invoke()
         self.wait_for(lambda: app.batch is None)
-        self.assertTrue((destination / "тест.jpg").is_file())
-        self.assertEqual(app.result_folder, destination)
+        self.assertTrue((results / "тест.jpg").is_file())
+        self.assertFalse((destination / "тест.jpg").exists())
+        self.assertEqual(app.result_folder, results)
+        self.assertEqual(app.last_report.output, results)
+        app.choose_source(self.folder, True)
+        self.wait_for(lambda: app.scan_job is None)
+        self.assertEqual(app.files, [self.source])
 
     def test_custom_destination_picker_outside_windows(self):
         with patch.object(pc.sys, "platform", "linux"), \
@@ -105,7 +113,10 @@ class InterfaceTests(unittest.TestCase):
         with patch.object(pc, "open_folder") as show:
             app.open_button.invoke()
             show.assert_called_once_with(default)
-        app.choose_source(self.source, False)
+        self.assertEqual(app.file_button["text"], "Выбрать одно фото")
+        with patch.object(pc.filedialog, "askopenfilename", return_value=str(self.source)):
+            app.file_button.invoke()
+        self.assertFalse(app.source_is_folder)
         self.assertTrue(app.open_button.instate(["disabled"]))
         custom = self.folder / "Папка с пробелами"
         custom.mkdir()
@@ -115,8 +126,9 @@ class InterfaceTests(unittest.TestCase):
         self.wait_for(lambda: app.batch is None)
         with patch.object(pc, "open_folder") as show:
             app.open_button.invoke()
-            show.assert_called_once_with(custom)
+            show.assert_called_once_with(custom / "Конвертация")
         app.reset_output()
+        self.assertEqual(app.output_folder(), default)
         self.assertTrue(app.open_button.instate(["disabled"]))
 
     def test_missing_folder_shows_error_without_recreating_it(self):
@@ -266,6 +278,8 @@ class InterfaceTests(unittest.TestCase):
         self.show_app()
         app = self.app
         card = app.start_button.master.master
+        for button in (app.file_button, app.folder_button):
+            self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
         initial_y = app.start_button.winfo_rooty()
         app.explicit_output = self.folder / ("Ш"*65 + " Конвертация")
         app.choose_source(self.folder / ("W"*64 + ".jpg"), False)
