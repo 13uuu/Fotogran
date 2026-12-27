@@ -170,21 +170,22 @@ def scan_folder(
 
 def preview_image(
     path: Path, bounds: tuple[int, int] = (1400, 1000), auto: bool = False,
-    *, ready: Event | None = None,
 ) -> tuple[Image.Image, tuple[int, int]]:
     with Image.open(path) as original:
         orientation = original.getexif().get(274)
         width, height = original.size
         size = (height, width) if orientation in (5, 6, 7, 8) else (width, height)
         # JPEG может уменьшить изображение ещё на этапе декодирования.
-        original.draft(original.mode, bounds)
+        if not auto:
+            original.draft(original.mode, bounds)
         ImageOps.exif_transpose(original, in_place=True)
-        original.thumbnail(bounds, RESAMPLE)
+        if not auto:
+            original.thumbnail(bounds, RESAMPLE)
         pixels, _ = prepare_pixels(original, keep_alpha=True)
         if auto:
-            if ready is not None:
-                ready.set()
+            # Как при сохранении, оцениваем размытие в исходном разрешении.
             pixels = print_ai.enhance(pixels, print_ai.auto_increase(size))
+            pixels.thumbnail(bounds, RESAMPLE)
         return pixels, size
 
 
@@ -902,7 +903,7 @@ class AISwitch(tk.Canvas):
         self.stop_burst()
         self.enabled = enabled
         start = self.position
-        selected = app.preview_path
+        app.refresh_ai_preview()
 
         def slide(t):
             self.position = start + (int(enabled)-start)*t
@@ -913,8 +914,6 @@ class AISwitch(tk.Canvas):
                 return
             if enabled and welcome and not (app.sheet or app.batch or app.viewer or app.cover or app.menu):
                 self.sparkle()
-            if selected and selected == app.preview_path:
-                app.update_preview(show_mia=not welcome)
 
         transition(self, 0.16, slide, apply)
 
@@ -1458,9 +1457,8 @@ class PhotoViewer(tk.Canvas):
         self.detail = None
         self.preview = self.image = app.preview_data
         self.job = None
-        if app.original_size[0] > 1400 or app.original_size[1] > 1000:
-            limit = 4000 if app.ai_switch.enabled else 6000
-            self.job = app.aux.submit(preview_image, app.preview_path, (limit, limit), app.ai_switch.enabled)
+        if not app.show_ai and self.image.size != app.original_size:
+            self.job = app.aux.submit(preview_image, app.preview_path, (6000, 6000))
         self.zoom = self.target = 1.0
         self.closing = False
         self.drag_origin = None
@@ -1748,13 +1746,13 @@ class ConverterApp:
         self.startup_update: SimpleQueue[fotogran_updates.Release | None] | None = None
         self.scan_stop = Event()
         self.scan_job: Future | None = None
-        self.preview_job: tuple[Path, Future] | None = None
-        self.preview_ready: Event | None = None
-        self.last_mia_path: Path | None = None
+        self.preview_job: tuple[Path, Future, bool] | None = None
         self.preview_path: Path | None = None
         self.preview_loaded: Path | None = None
         self.original_size = None
-        self.preview_data: Image.Image | None = None
+        self.original_preview: Image.Image | None = None
+        self.ai_preview: Image.Image | None = None
+        self.show_ai = False
         self.preview_photo: ImageTk.PhotoImage | None = None
         self.draw_id: str | None = None
         self.preview_text = ""
@@ -1904,9 +1902,12 @@ class ConverterApp:
         preview.grid(row=0, column=1, sticky="nsew")
         preview.columnconfigure(0, weight=1)
         preview.rowconfigure(1, weight=1)
-        ttk.Label(preview, text="Предпросмотр", style="Heading.TLabel").grid(
-            row=0, column=0, sticky="w", pady=(0, 11)
-        )
+        self.preview_heading = ttk.Label(preview, text="Предпросмотр", style="Heading.TLabel")
+        self.preview_heading.grid(row=0, column=0, sticky="w", pady=(6, 14))
+        self.ai_preview_button = ttk.Button(preview, text="Предпросмотр с ИИ", style="Primary.TButton",
+                                            padding=(12, 6), command=self.toggle_ai_preview)
+        self.ai_preview_button.grid(row=0, column=0, sticky="e", pady=(0, 8))
+        self.ai_preview_button.grid_remove()
         self.canvas = tk.Canvas(preview, highlightthickness=0, width=1, height=1)
         self.canvas.grid(row=1, column=0, sticky="nsew")
         self.canvas.bind("<Configure>", self.schedule_draw)
@@ -2248,7 +2249,6 @@ class ConverterApp:
 
     def choose_source(self, source: Path, is_folder: bool) -> None:
         self.source = source
-        self.last_mia_path = None
         self.source_is_folder = is_folder
         self.source_text.set(self.panel_path(source))
         self.from_format.set(AUTO if is_folder else EXTENSION_FORMAT.get(source.suffix.lower(), AUTO))
@@ -2336,9 +2336,38 @@ class ConverterApp:
             text += f"  →  {ow} × {oh}"
         self.photo_size.set(text + " пикс.")
 
-    def update_preview(self, *, show_mia=True) -> None:
+    @property
+    def preview_data(self):
+        return self.ai_preview if self.show_ai else self.original_preview
+
+    def refresh_ai_preview(self, *, reveal=False):
+        if not self.ai_switch.enabled or self.original_preview is None:
+            self.ai_preview_button.grid_remove()
+            self.ai_preview = None
+            self.show_ai = False
+            self.preview_heading.configure(text="Предпросмотр")
+        else:
+            self.preview_heading.configure(text="Результат с ИИ" if self.show_ai else "Оригинал")
+            self.ai_preview_button.configure(text="Показать оригинал" if self.show_ai else "Предпросмотр с ИИ")
+            self.ai_preview_button.grid()
+        self.update_dimensions()
+        self.draw_preview(reveal=reveal)
+
+    def toggle_ai_preview(self):
+        if (not self.ai_switch.enabled or self.original_preview is None or self.preview_job
+                or self.sheet or self.batch or self.viewer or self.menu or self.cover or self.closing):
+            return
+        if self.ai_preview is not None:
+            self.show_ai = not self.show_ai
+            self.refresh_ai_preview()
+            return
+        job = self.aux.submit(preview_image, self.preview_path, (6000, 6000), True)
+        self.preview_job = self.preview_path, job, True
+        MiaProgress(self, preview=True)
+
+    def update_preview(self) -> None:
         self.original_size = None
-        self.preview_data = None
+        self.original_preview = None
         self.preview_loaded = None
         self.preview_path = self.files[self.index] if self.files else None
         self.preview_position.set(f"{self.index + 1} из {len(self.files)}" if self.files else "0 из 0")
@@ -2356,19 +2385,9 @@ class ConverterApp:
         if self.preview_job is not None:
             self.preview_job[1].cancel()
             self.preview_job = None
-        # Сигнал принадлежит только текущему кадру. Старое задание после
-        # перелистывания не сможет открыть карточку поверх другой фотографии.
-        self.preview_ready = None
-        auto = self.ai_switch.enabled
-        if not auto or (not self.preview_path and not self.scan_job):
-            self.last_mia_path = None
         if self.preview_path is not None:
-            if auto and show_mia and self.preview_path != self.last_mia_path:
-                self.preview_ready = Event()
-            self.preview_job = self.preview_path, self.aux.submit(
-                preview_image, self.preview_path, auto=auto, ready=self.preview_ready,
-            )
-        self.draw_preview()
+            self.preview_job = self.preview_path, self.aux.submit(preview_image, self.preview_path), False
+        self.refresh_ai_preview()
 
     def move_preview(self, step: int) -> None:
         next_index = self.index + step
@@ -2413,10 +2432,12 @@ class ConverterApp:
             )
         else:
             picture = self.preview_data
-            scale = min(1, max(1, width-32)/picture.width, max(1, height-32)/picture.height)
-            if scale < 1:
-                size = max(1, round(picture.width*scale)), max(1, round(picture.height*scale))
-                picture = picture.resize(size, RESAMPLE)
+            # При сравнении «до / после» масштаб и положение снимка совпадают.
+            ow, oh = self.original_preview.size
+            scale = min(1, max(1, width-32)/ow, max(1, height-32)/oh)
+            size = max(1, round(ow*scale)), max(1, round(oh*scale))
+            if picture.size != size:
+                picture = picture.resize(size, RESAMPLE, reducing_gap=2)
             self.preview_photo = ImageTk.PhotoImage(picture, master=self.root)
             self.canvas.create_image(x, y, image=self.preview_photo, tags="picture")
             self.canvas.create_image(x, y, image=self.expand_icon, tags="expand")
@@ -2499,7 +2520,6 @@ class ConverterApp:
         base = self.source if self.source_is_folder else self.source.parent
         files = tuple(self.files)
         target = self.to_format.get()
-        self.preview_ready = None
         self.batch = Batch(files, base, output, target, tuple(self.scan_errors), self.ai_switch.enabled)
         if self.batch.auto:
             MiaProgress(self)
@@ -2643,29 +2663,28 @@ class ConverterApp:
             self.apply_filter()
 
         if self.preview_job is not None and self.preview_job[1].done():
-            path, job = self.preview_job
+            path, job, auto = self.preview_job
             self.preview_job = None
             if path == self.preview_path:
                 self.preview_loaded = path
                 try:
-                    self.preview_data, size = job.result()
-                    self.original_size = size
+                    pixels, size = job.result()
                 except Exception:
-                    self.preview_ready = None
-                    self.last_mia_path = None
-                    self.preview_text = "Не удалось открыть изображение"
-                    if pillow_heif is None and EXTENSION_FORMAT.get(path.suffix.lower()) == "HEIC":
-                        self.preview_text = "Для открытия HEIC установите pillow-heif"
+                    if auto:
+                        self.preview_heading.configure(text="Не удалось улучшить фото")
+                    else:
+                        self.preview_text = "Не удалось открыть изображение"
+                        if pillow_heif is None and EXTENSION_FORMAT.get(path.suffix.lower()) == "HEIC":
+                            self.preview_text = "Для открытия HEIC установите pillow-heif"
+                        self.draw_preview()
                 else:
-                    self.update_dimensions()
-                self.draw_preview(reveal=True)
-        # Файл успешно прочитан, можно показать Мию даже для очень быстрого улучшения.
-        if (self.preview_ready is not None and self.preview_ready.is_set()
-                and not (self.sheet or self.menu or self.cover or self.viewer)):
-            self.preview_ready = None
-            if self.ai_switch.enabled and not self.batch and not self.closing:
-                self.last_mia_path = self.preview_path
-                MiaProgress(self, preview=True)
+                    if auto:
+                        self.ai_preview = pixels
+                        self.show_ai = True
+                    else:
+                        self.original_preview = pixels
+                    self.original_size = size
+                    self.refresh_ai_preview(reveal=not auto)
         # Win32 вызывает обработчик команд изнутри Tk. Обращаться к Tk
         # безопасно только после возврата в основной цикл событий.
         if self.minimize_requested and not self.closing:

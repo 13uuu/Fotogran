@@ -185,13 +185,21 @@ class InterfaceTests(unittest.TestCase):
         for button in (app.start_button, app.cancel_button):
             self.assertGreaterEqual(bottom-button.winfo_rooty()-button.winfo_height(), 12)
 
-    def test_ai_switch_previews_without_saving(self):
+    def test_explicit_ai_preview_and_compare_without_saving(self):
         self.show_app()
         app = self.app
         switch = app.ai_switch
         self.assertFalse(switch.enabled)
         self.assertNotIn("→", app.photo_size.get())
+        button = app.ai_preview_button
+        self.assertFalse(button.winfo_ismapped())
         switch.event_generate("<Button-1>", x=200, y=18)
+        self.wait_for(lambda: button.winfo_ismapped() and not switch._transition)
+        self.assertIsNone(app.sheet)
+        self.assertIsNone(app.preview_job)
+        self.assertEqual(button["text"], "Предпросмотр с ИИ")
+        self.assertLess(app.preview_heading.winfo_x()+app.preview_heading.winfo_width(), button.winfo_x())
+        button.invoke()
         self.wait_for(lambda: isinstance(app.sheet, pc.MiaProgress))
         started = app.sheet.started
         self.assertIsNone(switch.burst)
@@ -201,6 +209,16 @@ class InterfaceTests(unittest.TestCase):
         self.wait_for(lambda: not app.sheet)
         self.assertGreaterEqual(time.monotonic() - started, 3.0)
         self.assertEqual(app.preview_data.size, (45, 60))
+        self.assertEqual(button["text"], "Показать оригинал")
+        bbox = app.canvas.bbox("picture")
+        with patch.object(pc.print_ai, "enhance", side_effect=AssertionError):
+            button.invoke()
+            self.assertEqual(app.preview_data.size, (30, 40))
+            self.assertEqual(app.canvas.bbox("picture"), bbox)
+            button.invoke()
+            self.assertIs(app.preview_data, app.ai_preview)
+            self.assertIsNone(app.sheet)
+            self.assertIsNone(app.preview_job)
         self.assertIn("30 × 40  →  45 × 60", app.photo_size.get())
         self.assertFalse(app.output_folder().exists())
         app.toggle_theme()
@@ -212,6 +230,8 @@ class InterfaceTests(unittest.TestCase):
         switch.event_generate("<space>")
         self.wait_for(lambda: not switch.enabled and app.preview_data and app.preview_data.size == (30, 40))
         self.assertNotIn("→", app.photo_size.get())
+        self.assertIsNone(app.ai_preview)
+        self.assertFalse(button.winfo_ismapped())
 
     def check_sticker(self, name):
         art = self.app.sheet.art
@@ -259,8 +279,9 @@ class InterfaceTests(unittest.TestCase):
         self.check_sticker("welcome.webp")
         self.assertEqual(app.sheet.start["text"], "Поехали!")
         app.sheet.start.invoke()
-        self.wait_for(lambda: not app.sheet and app.ai_switch.enabled and app.preview_data
-                      and app.preview_data.size == (45, 60))
+        self.wait_for(lambda: not app.sheet and app.ai_switch.burst is not None)
+        self.assertEqual(app.preview_data.size, (30, 40))
+        self.assertIsNone(app.preview_job)
         self.assertIsNone(app.batch)
         self.assertFalse(app.output_folder().exists())
         self.assertIsNotNone(app.ai_switch.burst)
@@ -303,41 +324,84 @@ class InterfaceTests(unittest.TestCase):
         self.assertIsNone(self.root.grab_current())
         app.choose_source(self.source, False)
         self.wait_for(lambda: app.preview_loaded == self.source)
-        self.assertIsInstance(app.sheet, pc.MiaProgress)
-        self.assertEqual(app.preview_data.size, (45, 60))
+        self.assertIsNone(app.sheet)
+        self.assertEqual(app.preview_data.size, (30, 40))
+        self.wait_for(app.ai_preview_button.winfo_ismapped)
 
-    def test_folder_enhances_each_selected_preview_only(self):
+    def test_folder_enhances_only_on_request_and_clears_comparison(self):
         self.show_app()
         app = self.app
         other = self.folder / "я.png"
         pc.Image.new("RGB", (80, 60), "red").save(other)
-        app.files.clear()
-        app.update_preview()
-        app.ai_switch.set(True)
-        self.wait_for(lambda: not app.ai_switch._transition)
         with patch.object(pc.print_ai, "enhance", wraps=pc.print_ai.enhance) as enhance:
+            app.ai_switch.set(True)
             app.choose_source(self.folder, True)
-            self.assertIsNone(app.sheet)
-            for count, (path, size) in enumerate(((self.source, (45, 60)), (other, (120, 90)),
-                                                  (self.source, (45, 60))), 1):
-                if count > 1:
-                    (app.next_button if count == 2 else app.prev_button).invoke()
-                self.wait_for(lambda: app.preview_loaded == path)
-                self.assertIsInstance(app.sheet, pc.MiaProgress)
-                self.assertEqual(app.preview_data.size, size)
-                self.assertEqual(enhance.call_count, count)
-                app.sheet.started -= 3
-                self.wait_for(lambda: app.sheet is None)
-            self.assertFalse(app.output_folder().exists())
-            app.reset_output()
-            self.wait_for(lambda: app.scan_job is None and app.preview_job is None)
-            self.assertIsNone(app.sheet)
-            app.ai_switch.set(False)
-            self.wait_for(lambda: not app.ai_switch._transition and not app.preview_job)
+            self.wait_for(lambda: app.preview_loaded == self.source)
             app.next_button.invoke()
             self.wait_for(lambda: app.preview_loaded == other)
             self.assertEqual(app.preview_data.size, (80, 60))
             self.assertIsNone(app.sheet)
+            enhance.assert_not_called()
+            app.ai_preview_button.invoke()
+            self.assertIsInstance(app.sheet, pc.MiaProgress)
+            app.sheet.started -= 3
+            self.wait_for(lambda: not app.sheet)
+            self.assertEqual(app.preview_data.size, (120, 90))
+            self.assertEqual(enhance.call_count, 1)
+            app.prev_button.invoke()
+            self.wait_for(lambda: app.preview_loaded == self.source)
+            self.assertIsNone(app.ai_preview)
+            self.assertFalse(app.show_ai)
+            self.assertEqual(app.preview_data.size, (30, 40))
+            app.next_button.invoke()
+            self.wait_for(lambda: app.preview_loaded == other)
+            self.assertEqual(app.preview_data.size, (80, 60))
+            self.assertIsNone(app.sheet)
+            self.assertFalse(app.output_folder().exists())
+            app.reset_output()
+            self.wait_for(lambda: app.scan_job is None and app.preview_job is None)
+            self.assertEqual(enhance.call_count, 1)
+
+    def test_fullscreen_respects_explicit_preview_and_reuses_result(self):
+        self.show_app()
+        app = self.app
+        wide = self.folder / "wide.png"
+        pc.Image.new("RGB", (1600, 100), "teal").save(wide)
+        app.ai_switch.set(True)
+        with patch.object(pc.print_ai, "enhance", wraps=pc.print_ai.enhance) as enhance:
+            app.choose_source(wide, False)
+            self.wait_for(lambda: app.preview_loaded == wide)
+            app.open_viewer()
+            self.wait_for(lambda: app.viewer.job is None)
+            self.assertEqual(app.viewer.image.size, (1600, 100))
+            app.escape(None)
+            self.wait_for(lambda: app.viewer is None)
+            enhance.assert_not_called()
+            app.ai_preview_button.invoke()
+            app.sheet.started -= 3
+            self.wait_for(lambda: not app.sheet)
+            app.open_viewer()
+            self.assertIsNone(app.viewer.job)
+            self.assertEqual(app.viewer.image.size, (2400, 150))
+            self.assertEqual(enhance.call_count, 1)
+            app.escape(None)
+            self.wait_for(lambda: app.viewer is None)
+
+    def test_failed_ai_preview_keeps_original_and_allows_retry(self):
+        self.show_app()
+        app = self.app
+        app.ai_switch.set(True)
+        original = app.preview_data
+        with patch.object(pc.print_ai, "enhance", side_effect=OSError("bad model")):
+            app.ai_preview_button.invoke()
+            app.sheet.started -= 3
+            self.wait_for(lambda: not app.sheet)
+        self.assertIs(app.preview_data, original)
+        self.assertIn("Не удалось", app.preview_heading["text"])
+        app.ai_preview_button.invoke()
+        app.sheet.started -= 3
+        self.wait_for(lambda: not app.sheet)
+        self.assertTrue(app.show_ai)
 
     def test_stale_preview_cannot_open_mia(self):
         self.show_app()
@@ -352,6 +416,7 @@ class InterfaceTests(unittest.TestCase):
 
         with patch.object(pc, "preview_image", side_effect=slow):
             app.ai_switch.set(True)
+            app.update_preview()
             try:
                 self.wait_for(entered.is_set)
                 self.assertIsNone(app.sheet)
@@ -370,7 +435,7 @@ class InterfaceTests(unittest.TestCase):
         self.show_app()
         app = self.app
         app.ai_switch.set(True, welcome=True)
-        self.wait_for(lambda: app.preview_data and app.preview_data.size == (45, 60))
+        self.wait_for(lambda: not app.ai_switch._transition)
         app.output_folder().mkdir()
         path = app.output_folder() / "тест.jpg"
         path.write_bytes(b"existing photo")
@@ -389,7 +454,7 @@ class InterfaceTests(unittest.TestCase):
         self.show_app()
         app = self.app
         app.ai_switch.set(True, welcome=True)
-        self.wait_for(lambda: app.preview_data and app.preview_data.size == (45, 60))
+        self.wait_for(lambda: not app.ai_switch._transition)
         app.to_format.set("PNG")
         started, finish = Event(), Event()
         enhance = pc.print_ai.enhance
@@ -429,7 +494,7 @@ class InterfaceTests(unittest.TestCase):
         self.show_app()
         app = self.app
         app.ai_switch.set(True, welcome=True)
-        self.wait_for(lambda: app.preview_data and app.preview_data.size == (45, 60))
+        self.wait_for(lambda: not app.ai_switch._transition)
         app.files = [self.source, self.source]
         entered, finish = Event(), Event()
         enhance = pc.print_ai.enhance

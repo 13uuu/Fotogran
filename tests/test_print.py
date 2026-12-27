@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PIL import Image, ImageChops, ImageDraw, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageStat
 
 import photo_converter as pc
 import print_ai
@@ -32,7 +32,7 @@ class PrintTests(unittest.TestCase):
                 self.assertEqual(result.size, size)
         preview, original = pc.preview_image(paths[1], (100, 100), auto=True)
         self.assertEqual(original, sizes[1])
-        self.assertEqual(preview.height, 125)
+        self.assertEqual(preview.height, 100)
 
     def test_sizes_and_off(self):
         self.assertEqual(print_ai.print_size((4000, 3000), 25), (5000, 3750))
@@ -81,6 +81,27 @@ class PrintTests(unittest.TestCase):
             return sum(ImageStat.Stat(ImageChops.difference(reference, image)).rms)
 
         self.assertLess(error(restored), error(baseline)*0.9)
+
+    def test_blurred_jpeg_recovers_detail_and_matches_saved_png(self):
+        reference = Image.new("RGB", (450, 300), "#c7a19a")
+        draw = ImageDraw.Draw(reference)
+        for x in range(5, 400, 60):
+            draw.ellipse((x, 30, x+44, 268), fill="#492d30")
+        source = self.folder / "soft.jpg"
+        reference.resize((300, 200), pc.RESAMPLE).filter(
+            ImageFilter.GaussianBlur(2.4)).save(source, quality=75)
+        with patch.object(print_ai, "_softness", return_value=0):
+            previous, _ = pc.preview_image(source, auto=True)
+        preview, _ = pc.preview_image(source, auto=True)
+        path = pc.convert_image(source, Path(source.name), self.folder / "out", "PNG", auto=True)
+        with Image.open(path) as result:
+            self.assertEqual(preview.tobytes(), result.tobytes())
+
+        def error(image):
+            return sum(ImageStat.Stat(ImageChops.difference(reference, image)).rms)
+
+        self.assertLess(error(preview), error(previous)*0.95)
+        self.assertEqual(print_ai._softness(reference.convert("L")), 0)
 
     def test_tiny_images_and_hidden_colors(self):
         for size in ((1, 1), (1, 10), (7, 1), (2, 2)):
