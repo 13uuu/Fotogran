@@ -1491,8 +1491,14 @@ class PhotoViewer(tk.Canvas):
         self.detail = None
         self.preview = self.image = app.preview_data
         self.job = None
+        self.original = app.original_preview
         if not app.show_ai and self.image.size != app.original_size:
             self.job = app.aux.submit(preview_image, app.preview_path, (6000, 6000))
+        if app.ai_preview is not None:
+            self.compare_button = ttk.Button(self, command=self.compare, takefocus=False, padding=(14, 8))
+            self.compare_button.place(relx=0.5, rely=1, y=-20, anchor="s")
+            self.compare_caption()
+            self.bind("<KeyRelease-space>", self.compare)
         self.zoom = self.target = 1.0
         self.closing = False
         self.drag_origin = None
@@ -1545,14 +1551,33 @@ class PhotoViewer(tk.Canvas):
 
         transition(self, 0.30, frame, self.leave if closing else self.sharpen)
 
+    def compare_caption(self):
+        action = "Показать оригинал" if self.image is self.app.ai_preview else "Показать результат"
+        self.compare_button.configure(text=action + "   ·   Пробел")
+
+    def compare(self, event=None):
+        if self.closing or self._transition or self.drag_origin or self.job:
+            return
+        self.cancel_detail()
+        if self.image is self.app.ai_preview:
+            self.image = self.original
+            if self.original.size != self.app.ai_preview.size:
+                self.job = self.app.aux.submit(preview_image, self.app.preview_path, (6000, 6000))
+        else:
+            self.image = self.app.ai_preview
+        self.compare_caption()
+        self.render(self.cx, self.cy, self.width*self.zoom)
+        self.sharpen()
+
     def sharpen(self):
         self.fraction = 1
         if self.job is not None and self.job.done():
             try:
-                self.image, _ = self.job.result()
+                self.original, _ = self.job.result()
             except Exception:
                 # Если исходник перемещён, доступно уже загруженное превью.
-                self.image = self.preview
+                pass
+            self.image = self.original
             self.job = None
         if self.job is None and not self.drag_origin:
             self.draw_tiles(background=True)

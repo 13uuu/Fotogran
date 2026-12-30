@@ -176,6 +176,40 @@ class PrintTests(unittest.TestCase):
         result = print_ai.enhance(image, restore=True)
         self.assertEqual(result.getchannel("A").tobytes(), grain)
 
+    def test_backlit_restoration_survives_preview_and_export(self):
+        image = Image.new("RGB", (800, 540), "#554747")
+        image.paste("white", (0, 0, 140, 540))
+        image.paste(self.pattern().filter(ImageFilter.GaussianBlur(2)), (225, 125))
+        rng = random.Random(26)
+        grain = bytes(round(rng.gauss(128, 5)) for _ in range(image.width * image.height))
+        noise = Image.frombytes("L", image.size, grain).convert("RGB")
+        image = ImageChops.add(image, noise, offset=-128)
+        path = self.folder / "тени.jpg"
+        image.save(path, quality=82)
+        src = path.read_bytes()
+        progress = []
+        before, _ = pc.preview_image(path, (200, 135))
+        auto, _ = pc.preview_image(path, (200, 135), auto=True)
+        preview, _ = pc.preview_image(path, (200, 135), auto=True, restore=True)
+        out = pc.convert_image(path, Path(path.name), self.folder / "out", "PNG",
+                               auto=True, progress=progress.append, restore=True)
+        with Image.open(out) as saved:
+            self.assertEqual(saved.size, image.size)
+            saved.thumbnail(preview.size, pc.RESAMPLE)
+            self.assertEqual(saved.tobytes(), preview.tobytes())
+
+        def shadow(photo):
+            return ImageStat.Stat(photo.crop((42, 30, 55, 110)).convert("L")).mean[0]
+
+        self.assertGreater(shadow(auto), shadow(before) + 5)
+        self.assertGreater(shadow(preview), shadow(auto) + 8)
+        # Даже в белом окне есть зерно и потери JPEG. Сравниваем с входным кадром.
+        window = (5, 12, 26, 118)
+        self.assertLess(self.error(before.crop(window), preview.crop(window)), 4)
+        self.assertEqual(src, path.read_bytes())
+        self.assertEqual(progress, sorted(progress))
+        self.assertEqual(progress[-1], 1)
+
     def test_blurred_jpeg_recovers_detail_and_matches_saved_png(self):
         reference = self.pattern()
         source = self.folder / "soft.jpg"

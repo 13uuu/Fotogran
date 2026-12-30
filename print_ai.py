@@ -15,7 +15,7 @@ LIBRARY = ROOT / ("print_sr.dll" if os.name == "nt" else "print_sr.so")
 STRIPE_PIXELS = 256 * 1024
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=len(MODELS))
 def _model(name):
     function, count = MODELS[name]
     weights = ctypes.c_float * count
@@ -142,7 +142,7 @@ def _recovery_mask(gray, restore):
                 soft += 1
         weight = max(0, min(1, (0.26-ratio)*12))
         if restore:
-            weight = 0.35 + 0.65*weight
+            weight = 0.55 + 0.45*weight
         weights.append(round(255 * weight * max(0, 1 - peak/8)))
     if not restore and (soft < 4 or soft < 0.43*count):
         return None
@@ -156,7 +156,17 @@ def _recover(pixels, gray, mask, progress, restore):
     # Опорное изображение и масштаб совпадают с использованными при обучении.
     low = gray.resize(tuple(n//2 for n in gray.size), Image.Resampling.LANCZOS)
     base = low.resize(gray.size, Image.Resampling.LANCZOS)
-    residual = _details(low, gray.size, progress, "recover")
+    # На крупных кадрах смаз может быть шире шага первой сети.
+    # Смешиваем предсказания двух масштабов до применения локальной маски.
+    two_scales = restore and min(gray.size) >= 512
+    report = (lambda t: progress(t * 0.7)) if two_scales and progress else progress
+    residual = _details(low, gray.size, report, "recover")
+    if two_scales:
+        coarse = gray.resize(tuple(n//3 for n in gray.size), Image.Resampling.LANCZOS)
+        report = (lambda t: progress(0.7 + 0.3*t)) if progress else None
+        wide = _details(coarse, gray.size, report, "deblur")
+        residual = Image.blend(residual, wide, 0.35)
+        del wide, coarse
     gain = 0.64 if restore else 0.48
     estimate = ImageChops.add(base, residual.point(
         [128 + round(v*gain) for v in range(-128, 128)]), offset=-128)
@@ -168,6 +178,29 @@ def _recover(pixels, gray, mask, progress, restore):
         gray = smooth.convert("L")
     delta = ImageChops.subtract(estimate, gray, offset=128)
     return pixels, Image.composite(delta, Image.new("L", gray.size, 128), mask)
+
+
+def _restore_light(gray, detail, restore):
+    """Вернуть контраст в тенях на масштабе, видимом и в уменьшенном фото."""
+    radius = min(5, max(1, max(gray.size) / 900))
+    smooth = gray.filter(ImageFilter.BoxBlur(radius))
+    broad = smooth.filter(ImageFilter.GaussianBlur(radius * 6))
+    # Подсветить тени при встречном свете. Игнорируем мелкие блики.
+    hist = broad.histogram()
+    area = gray.width * gray.height
+    backlit = max(0, min(1, (sum(hist[226:])/area - 0.03)/0.045, sum(hist[:115])/(0.25*area)))
+    if backlit:
+        lift = backlit * (27 if restore else 12)
+        curve = [128 + round(lift * max(0, 1 - ((v-98)/97)**2)) for v in range(256)]
+        detail = ImageChops.add(detail, smooth.point(curve), offset=-128)
+    # Слабые переходы проявляем, на резких границах сводим усиление к нулю.
+    if restore:
+        amount = min(0.78, max(gray.size) / 1600)
+        curve = [128 + round(v * amount * max(0, min(1, (abs(v)-1)/5, (65-abs(v))/35)))
+                 for v in range(-128, 128)]
+        contrast = ImageChops.subtract(smooth, broad, offset=128).point(curve)
+        detail = ImageChops.add(detail, contrast, offset=-128)
+    return detail
 
 
 def enhance(pixels, progress=None, quantization=None, restore=False):
@@ -191,10 +224,11 @@ def enhance(pixels, progress=None, quantization=None, restore=False):
     mask = None
     if medium < 0.60 and wide < 0.45 and (restore or strength < 0.52):
         mask = _recovery_mask(gray, restore)
-    if mask is not None:
+    recovered = mask is not None
+    if recovered:
         pixels, detail = _recover(pixels, gray, mask, report, restore)
         del mask
-        gain, limit = 1, 38 if restore else 26
+        gain, limit = 1, 26
     elif strength > 0.24:
         # При обучении радиус размытия составляет около одного шага сети.
         scale = 1.15 + 1.8 * medium + 5.25 * wide**2
@@ -218,7 +252,7 @@ def enhance(pixels, progress=None, quantization=None, restore=False):
     # плавно уменьшаем поправку, чтобы не создавать светлых ореолов.
     detail = detail.point([128 + round(v * gain) for v in range(-128, 128)])
     correction = ImageStat.Stat(detail).stddev[0]
-    if not denoised and correction < 3:
+    if not restore and not denoised and correction < 3:
         radius = max(1, min(6, max(size) / 1150))
         smooth = gray.filter(ImageFilter.BoxBlur(radius))
         local = smooth.filter(ImageFilter.BoxBlur(radius * (15 if correction < 1 else 7)))
@@ -229,6 +263,10 @@ def enhance(pixels, progress=None, quantization=None, restore=False):
         clarity = ImageChops.subtract(smooth, local, offset=128).point(curve)
         detail = ImageChops.add(detail, clarity, offset=-128)
         del smooth, local, clarity
+    if min(size) >= 48 and (restore or recovered or strength > 0.24):
+        detail = _restore_light(gray, detail, restore)
+        if restore:
+            limit = 48
     del gray
     result = pixels.copy()
     del pixels
