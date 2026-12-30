@@ -86,6 +86,31 @@ class PrintTests(unittest.TestCase):
         self.assertLess(changes[0], changes[1])
         self.assertLess(changes[1], changes[2])
 
+    def test_recovers_broad_low_contrast_edges(self):
+        target = Image.new("RGB", (400, 300), (110,)*3)
+        ImageDraw.Draw(target).ellipse((35, 30, 365, 270), fill=(160,)*3)
+        photo = target.filter(ImageFilter.GaussianBlur(8))
+        restored = print_ai.enhance(photo)
+        self.assertLess(self.error(target, restored), self.error(target, photo)*0.90)
+
+    def test_large_photo_keeps_visible_fine_detail_in_preview(self):
+        photo = Image.new("RGB", (1920, 120), "#96908a")
+        draw = ImageDraw.Draw(photo)
+        for x in range(0, photo.width, 28):
+            draw.line((x, 0, x+60, 120), fill="#b5afb0", width=9)
+        photo = photo.filter(ImageFilter.GaussianBlur(0.75))
+        path = self.folder / "ткань.png"
+        photo.save(path)
+        before, _ = pc.preview_image(path, (480, 120))
+        after, _ = pc.preview_image(path, (480, 120), auto=True)
+        self.assertEqual(after.size, before.size)
+        self.assertGreater(self.error(before, after), 3)
+        out = pc.convert_image(path, Path(path.name), self.folder / "out", "PNG", auto=True)
+        with Image.open(out) as saved:
+            self.assertEqual(saved.size, photo.size)
+            saved.thumbnail((480, 120), pc.RESAMPLE)
+            self.assertEqual(after.tobytes(), saved.tobytes())
+
     def test_noise_is_reduced_and_alpha_preserved(self):
         rng = random.Random(42)
         image = Image.new("RGBA", (139, 127))

@@ -286,19 +286,27 @@ class InterfaceTests(unittest.TestCase):
         button = app.theme_button
         x = button.winfo_rootx() - self.root.winfo_rootx() + button.winfo_width()//2
         y = button.winfo_rooty() - self.root.winfo_rooty() + button.winfo_height()//2
-        with patch.object(pc, "window_image", side_effect=[before, after]):
-            app.toggle_theme()
-            self.assertIsNotNone(app.cover)
-            app.toggle_theme()  # Повторный клик во время волны.
-            self.assertFalse(app.dark)
+        with patch.object(pc, "window_image", side_effect=[before, after]) as grab, \
+                patch.object(pc.tk, "Toplevel", side_effect=AssertionError("Лишнее окно")), \
+                patch.object(app, "apply_theme", wraps=app.apply_theme) as apply:
+            button.invoke()
+            cover = app.cover
+            self.assertIsNotNone(cover)
+            for _ in range(3):
+                self.root.update()
+                button.invoke()
+                self.assertIs(app.cover, cover)
             self.wait_for(lambda: not app.cover)
+            self.assertFalse(app.dark)
+            apply.assert_called_once_with()
+            self.assertEqual(grab.call_count, 1 if pc.sys.platform == "win32" else 2)
         self.assertIs(app.preview_photo, preview)
         self.assertEqual(button.winfo_rootx() - self.root.winfo_rootx() + button.winfo_width()//2, x)
         self.assertIsNone(self.root.grab_current())
         mask = pc.wave_mask(size, x, y, 0.5)
         self.assertEqual(mask.getpixel((x, y)), 255)
         self.assertEqual(mask.getpixel((0, size[1]-1)), 0)
-        with patch.object(pc, "window_image", side_effect=[after, None]):
+        with patch.object(pc, "window_image", return_value=None):
             app.toggle_theme()
         self.assertIsNone(app.cover)
         self.assertTrue(app.dark)

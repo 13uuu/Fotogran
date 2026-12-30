@@ -121,34 +121,51 @@ def enhance(pixels, progress=None, quantization=None):
     # На крупных контурах оцениваем его повторно и подбираем шаг сети.
     fine = _softness(gray)
     medium = _softness(gray.reduce(2))
-    strength = max(fine, min(1, (medium-0.22)*2))
+    # При сильном размытии контуры различимы только на третьем масштабе.
+    wide = _softness(gray.reduce(4))
+    strength = max(fine, min(1, (medium-0.22)*2), (wide-0.55)*2)
     report = (lambda t: progress(0.8*t)) if progress else None
     # Первый коэффициент таблицы JPEG описывает шаг квантования средней
     # яркости блока 8×8. При крупном шаге резкость подчеркнула бы сетку.
     table = (quantization or {}).get(0)
     if strength > 0.24:
         # При обучении радиус размытия составляет около одного шага сети.
-        wide = _softness(gray.reduce(4)) if medium else 0
         scale = 1.15 + 1.8 * medium + 5.25 * wide**2
         coarse = gray.resize(tuple(round(n/scale) for n in size), Image.Resampling.LANCZOS)
         detail = _details(coarse, size, report, "deblur")
         del coarse
         detail = detail.filter(ImageFilter.GaussianBlur(0.2 * scale))
-        gain = min(0.69, 0.9 * strength)
+        gain = min(0.73, strength)
         limit = 6 + round(42 * strength)
     elif table and table[0] >= 8 and not denoised and (table[0] >= 11 or fine == 0):
         detail = _details(gray, size, report, "jpeg")
-        gain, limit = 10 / 48, 16
+        gain, limit = 0.21, 16
     else:
         detail = _details(gray, size, report, "print")
-        # На резких снимках и после шумоподавления сдерживаем микроконтраст.
-        small = min(1, max(0, (1800 - max(size))/900))
-        gain = 0.04 if denoised else 0.08 + 0.16 * small * min(1, fine * 25)
-        limit = 6 + round(12 * small)
+        # Одинаково обрабатываем мягкие детали на больших и маленьких снимках.
+        soft = min(1, fine * 12)
+        gain = 0.04 if denoised else 0.13 * (1 + soft)
+        limit = 6 + round(10 * soft)
+    # Слабая поправка сети теряется при уменьшении фотографии для просмотра.
+    # Добавляем локальный контраст лишь в этом случае. На резких границах
+    # плавно уменьшаем поправку, чтобы не создавать светлых ореолов.
+    detail = detail.point([128 + round(v * gain) for v in range(-128, 128)])
+    correction = ImageStat.Stat(detail).stddev[0]
+    if not denoised and correction < 3:
+        radius = max(1, min(6, max(size) / 1150))
+        smooth = gray.filter(ImageFilter.BoxBlur(radius))
+        local = smooth.filter(ImageFilter.BoxBlur(radius * (15 if correction < 1 else 7)))
+        # Отсекаем слабые перепады между блоками JPEG и однородными участками.
+        amount = (3 - correction) * (0.04 if table and table[0] >= 5 else 0.11)
+        curve = [128 + round(v * amount * max(0, min(1, (abs(v)-3)/6, (52-abs(v))/28)))
+                 for v in range(-128, 128)]
+        clarity = ImageChops.subtract(smooth, local, offset=128).point(curve)
+        detail = ImageChops.add(detail, clarity, offset=-128)
+        del smooth, local, clarity
     del gray
     result = pixels.copy()
     del pixels
-    values = [128 + max(-limit, min(limit, round((v-128)*gain))) for v in range(256)]
+    values = [128 + max(-limit, min(limit, v)) for v in range(-128, 128)]
     w, h = size
     rows = max(1, STRIPE_PIXELS // w)
     for top in range(0, h, rows):

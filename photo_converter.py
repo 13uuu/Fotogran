@@ -788,6 +788,35 @@ if sys.platform == "win32":
 
     SC_MINIMIZE, SC_MAXIMIZE = 0xF020, 0xF030
 
+    def reveal_theme(cover, x, y, width, height):
+        """Раскрываем новые цвета под единственным снимком старой темы."""
+        gdi, user = ctypes.windll.gdi32, ctypes.windll.user32
+        gdi.CreateRectRgn.restype = gdi.CreateEllipticRgn.restype = wintypes.HRGN
+        hwnd = wintypes.HWND(cover.winfo_id())
+        client = wintypes.HWND(cover.master.winfo_id())
+        radius = math.hypot(max(x, width-x), max(y, height-y)) + 2
+
+        def draw(t):
+            r = round(radius * t)
+            if not r or t >= 1:
+                return
+            hole = wintypes.HRGN(gdi.CreateEllipticRgn(x-r, y-r, x+r, y+r))
+            if not hole:
+                return
+            region = wintypes.HRGN(gdi.CreateRectRgn(0, 0, width, height))
+            ok = region and gdi.CombineRgn(region, region, hole, 4)  # RGN_DIFF
+            gdi.DeleteObject(hole)
+            # Успешный SetWindowRgn передаёт область в собственность Windows.
+            if not ok or not user.SetWindowRgn(hwnd, region, True):
+                if region:
+                    gdi.DeleteObject(region)
+                return
+            # Закрашиваем только открывшиеся участки до следующего кадра.
+            user.RedrawWindow(client, None, None, 0x0180)  # ALLCHILDREN | UPDATENOW
+
+        transition(cover, 0.4, draw, cover.destroy)
+
+
     def bind_window_commands(app):
         # Команды от кнопок рамки и двойного клика по заголовку. Остальные
         # сообщения, включая восстановление с панели задач, обрабатывает Tk.
@@ -2015,30 +2044,27 @@ class ConverterApp:
         cover.photo = ImageTk.PhotoImage(image, master=root)
         cover.configure(image=cover.photo)
         cover.bind("<Destroy>", lambda e: setattr(self, "cover", None))
-        # Пока Tk перестраивает стили, на Windows удерживаем старый кадр
-        # поверх клиента. Снимок по HWND видит только сам клиент под ним.
-        shield = None
-        try:
-            if sys.platform == "win32":
-                shield = tk.Toplevel(root)
-                shield.withdraw()
-                shield.overrideredirect(True)
-                shield.transient(root)
-                shield.geometry(f"+{root.winfo_rootx()}+{root.winfo_rooty()}")
-                tk.Label(shield, image=cover.photo, borderwidth=0, highlightthickness=0).pack()
-                shield.deiconify()
-                shield.update_idletasks()
-            self.apply_theme()
-            root.update_idletasks()
-            target = window_image(root)
-            if target is None or target.size != image.size:
-                cover.destroy()
-                return
+        if sys.platform == "win32":
+            # Перекрываем клиентскую область до смены стилей. Отдельное окно
+            # успевало показать новую тему, а затем снова старую перед волной.
             cover.place(x=0, y=0)
             cover.update_idletasks()
-        finally:
-            if shield is not None:
-                shield.destroy()
+            if not cover.winfo_viewable():
+                cover.destroy()
+                self.apply_theme()
+                return
+            cover.grab_set()
+        self.apply_theme()
+        root.update_idletasks()
+        if sys.platform == "win32":
+            reveal_theme(cover, x, y, *image.size)
+            return
+
+        target = window_image(root)
+        if target is None or target.size != image.size:
+            cover.destroy()
+            return
+        cover.place(x=0, y=0)
 
         def redraw(t):
             if t <= 0 or t >= 1:
