@@ -7,9 +7,12 @@
 ```sh
 python -m pip install -r requirements.txt
 python tools/build_sr.py
+python packaging/build_windows.py --prepare-restoration
 python -m unittest discover -s tests -v
 python photo_converter.py
 ```
+
+В Linux x64 перед подготовкой реставрации установите библиотеку командой `python -m pip install --no-deps onnxruntime==1.22.1`. При сборке Windows нужные DLL извлекаются из проверенных архивов. Сценарий с ключом `--prepare-restoration` готовит файлы для запуска из исходников в каталоге `build/`.
 
 Тесты интерфейса требуют графического дисплея. При его отсутствии они пропускаются. Для проверки всех пяти форматов нужна сборка Pillow с WebP и pillow-heif с поддержкой записи HEIC.
 
@@ -42,13 +45,15 @@ python packaging/build_windows.py --sevenzip "C:\Program Files\7-Zip\7z.exe"
 python packaging/build_windows.py
 ```
 
-Сценарий загружает три файла в `build/` и проверяет каждый по SHA-256. Для повторной сборки без сети установите зависимости и заранее положите туда эти же файлы под теми же именами. Ссылки и контрольные суммы заданы в [build_windows.py](../packaging/build_windows.py).
+Сценарий загружает недостающие файлы в `build/` и проверяет каждый по SHA-256. Для повторной сборки без сети установите зависимости и заранее положите туда эти же файлы под теми же именами. Ссылки и контрольные суммы заданы в [build_windows.py](../packaging/build_windows.py).
 
 | Файл | Назначение |
 |---|---|
 | `Fotogran-Setup-2.0.3-x64.exe` из [релиза 2.0.3](https://github.com/13uuu/Fotogran/releases/tag/2.0.3) | Источник Python 3.13.12, Tcl/Tk, Pillow 13.0.0, pillow-heif 1.9.0, загрузчика, помощника обновлений, DLL и изображений мастера |
 | `nsis-3.13.7507.353-negrutiu-amd64.exe` | Компилятор NSIS с поддержкой `Target amd64-unicode` |
 | `rcedit-x64.exe` версии 2.0.0 | Обновление версии в свойствах загрузчика Fotogran.exe |
+
+Дополнительно используются `yunet.onnx`, `general.onnx`, `gfpgan.onnx`, заголовок `onnxruntime_c_api.h` и пакеты ONNX Runtime и Microsoft Visual C++ Runtime. Конкретные версии и контрольные суммы записаны в сценарии сборки. Из пакетов для Windows используются только нативные библиотеки и лицензии. Установленному приложению не нужны Python, отдельная установка моделей или доступ к сети для обработки.
 
 Сценарий распаковывает базовую среду во временную папку, заменяет Python-модули локальными, обновляет свойства EXE и собирает новый установщик по [installer.nsi](../packaging/installer.nsi). Иконку создаёт `make_app_icon()`. Удаление выполняется по списку файлов сборки. Чужие файлы в папке приложения сохраняются.
 

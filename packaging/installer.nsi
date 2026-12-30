@@ -11,7 +11,7 @@ OutFile "Fotogran-Setup-${VERSION}-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\Fotogran"
 InstallDirRegKey HKCU "${APPKEY}" "InstallDir"
 RequestExecutionLevel user
-SetCompressor /SOLID lzma
+SetCompressor lzma
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey /LANG=1049 "CompanyName" "13uuu"
 VIAddVersionKey /LANG=1049 "FileDescription" "Установщик Фотограни"
@@ -111,7 +111,12 @@ FunctionEnd
 Section "Фотогрань"
     !insertmacro CheckRunning
     SetOutPath "$INSTDIR"
-    File /r "app\*"
+    File /r /x "*.onnx" "app\*"
+    SetOutPath "$INSTDIR\runtime\assets"
+    SetCompress off
+    File "app\runtime\assets\*.onnx"
+    SetCompress auto
+    SetOutPath "$INSTDIR"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     CreateShortcut "$SMPROGRAMS\Фотогрань.lnk" "$INSTDIR\Fotogran.exe"
     WriteRegStr HKCU "${APPKEY}" "InstallDir" "$INSTDIR"

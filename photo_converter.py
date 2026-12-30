@@ -170,6 +170,7 @@ def scan_folder(
 
 def preview_image(
     path: Path, bounds: tuple[int, int] = (1400, 1000), auto: bool = False, restore: bool = False,
+    progress=None,
 ) -> tuple[Image.Image, tuple[int, int]]:
     with Image.open(path) as original:
         orientation = original.getexif().get(274)
@@ -184,7 +185,7 @@ def preview_image(
         pixels, _ = prepare_pixels(original, keep_alpha=True)
         if auto:
             # Как при сохранении, оцениваем размытие в исходном разрешении.
-            pixels = print_ai.enhance(pixels, None, getattr(original, "quantization", None), restore)
+            pixels = print_ai.enhance(pixels, progress, getattr(original, "quantization", None), restore)
             pixels.thumbnail(bounds, RESAMPLE)
         return pixels, size
 
@@ -1331,6 +1332,10 @@ class MiaProgress(Sheet):
         app = self.app
         elapsed = time.monotonic() - self.started
         busy = app.preview_job if self.preview else app.batch
+        if self.preview and app.restore and busy:
+            text = f"Реставрация на компьютере · {int(100*app.preview_progress)} %"
+            if self.caption["text"] != text:
+                self.caption.configure(text=text)
         if not busy and elapsed >= 3.0:
             super().dismiss()
 
@@ -2450,7 +2455,10 @@ class ConverterApp:
             self.preview_heading.configure(text="Предпросмотр")
         else:
             title = "Реставрация" if self.restore else "Результат с ИИ"
-            self.preview_heading.configure(text=title if self.show_ai else "Оригинал")
+            heading = title if self.show_ai else "Оригинал"
+            if self.restore:
+                heading += " · ИИ может изменить черты лица"
+            self.preview_heading.configure(text=heading)
             self.ai_preview_button.configure(text="Показать оригинал" if self.show_ai else "Предпросмотр с ИИ")
             self.ai_preview_button.grid()
         self.update_dimensions()
@@ -2464,7 +2472,9 @@ class ConverterApp:
             self.show_ai = not self.show_ai
             self.refresh_ai_preview()
             return
-        job = self.aux.submit(preview_image, self.preview_path, (6000, 6000), True, self.restore)
+        self.preview_progress = 0.0
+        job = self.aux.submit(preview_image, self.preview_path, (6000, 6000), True, self.restore,
+                              lambda value: setattr(self, "preview_progress", value))
         self.preview_job = self.preview_path, job, True
         MiaProgress(self, preview=True)
 

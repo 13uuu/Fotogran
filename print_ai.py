@@ -204,6 +204,22 @@ def _restore_light(gray, detail, restore):
 
 
 def enhance(pixels, progress=None, quantization=None, restore=False):
+    if not restore or min(pixels.size) < 128:
+        return _enhance(pixels, progress, quantization, restore)
+    # Цвет под прозрачными пикселями не должен влиять на видимые границы.
+    if pixels.mode == "RGBA" and pixels.getchannel("A").getextrema()[0] < 255:
+        return _enhance(pixels, progress, quantization, restore)
+
+    from portrait import restore_photo
+    source = pixels if pixels.mode == "RGB" else pixels.convert("RGB")
+    base = _enhance(source, (lambda t: progress(t*0.15)) if progress else None, quantization, True)
+    result = restore_photo(source, base, (lambda t: progress(0.15 + 0.85*t)) if progress else None)
+    if pixels.mode == "RGBA":
+        result.putalpha(255)
+    return result
+
+
+def _enhance(pixels, progress, quantization, restore):
     size = pixels.size
     gray = pixels.convert("L")
     if pixels.mode == "RGBA":
