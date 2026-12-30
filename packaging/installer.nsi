@@ -35,7 +35,7 @@ VIAddVersionKey /LANG=1049 "OriginalFilename" "Fotogran-Setup-${VERSION}-x64.exe
 !define MUI_HEADERIMAGE_BITMAP "modern-header.bmp"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "modern-wizard.bmp"
 !define MUI_WELCOMEPAGE_TITLE "Установка Фотограни"
-!define MUI_WELCOMEPAGE_TEXT "Версия ${VERSION} от 13uuu.$\r$\n$\r$\nФотогрань конвертирует фотографии в HEIC, JPEG, PNG, WebP и BMP.$\r$\n$\r$\nЗакройте Фотогрань и нажмите «Далее», чтобы начать установку."
+!define MUI_WELCOMEPAGE_TEXT "Версия ${VERSION} от 13uuu.$\r$\n$\r$\nФотогрань конвертирует фотографии в HEIC, JPEG, PNG, WebP, BMP и PDF.$\r$\n$\r$\nЗакройте Фотогрань и нажмите «Далее», чтобы начать установку."
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_PAGE_HEADER_SUBTEXT "Выберите папку для установки Фотограни."
 !define MUI_DIRECTORYPAGE_TEXT_TOP "Чтобы установить программу в указанную папку, нажмите «Установить». Чтобы выбрать другую папку, нажмите «Обзор»."
@@ -121,7 +121,7 @@ Section "Фотогрань"
     CreateShortcut "$SMPROGRAMS\Фотогрань.lnk" "$INSTDIR\Fotogran.exe"
     WriteRegStr HKCU "${APPKEY}" "InstallDir" "$INSTDIR"
     WriteRegStr HKCU "${APPKEY}" "Version" "${VERSION}"
-    !if "${VERSION}" == "2.1.6"
+    !if "${VERSION}" == "2.2.7"
         WriteRegStr HKCU "${APPKEY}" "MiaWelcome" "${VERSION}"
     !endif
     WriteRegStr HKCU "${UNKEY}" "DisplayName" "Фотогрань"

@@ -1,7 +1,7 @@
 {
   "product": "Fotogran.PhotoConverter",
-  "version": "2.1.6",
-  "installer": "https://github.com/13uuu/Fotogran/releases/download/2.1.6/Fotogran-Setup-2.1.6-x64.exe",
-  "size": 23772736,
-  "sha256": "b7b382b87110f3897c1497ac740242eb232d3c874da8e5ee5cd66179576880ad"
+  "version": "2.2.7",
+  "installer": "https://github.com/13uuu/Fotogran/releases/download/2.2.7/Fotogran-Setup-2.2.7-x64.exe",
+  "size": 204705672,
+  "sha256": "ce4aa7accc815cd655208c33bcd83ff81b5553dbaa16452180e8301e6953b635"
 }

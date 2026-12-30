@@ -304,6 +304,12 @@ class PrintTests(unittest.TestCase):
         for fmt in pc.SAVE_FORMATS:
             with self.subTest(fmt=fmt):
                 new = pc.convert_image(src, Path(src.name), self.folder / "out", fmt, auto=True)
+                if fmt == "PDF":
+                    data = new.read_bytes()
+                    self.assertTrue(data.startswith(b"%PDF-"))
+                    self.assertIn(b"/Width 80", data)
+                    self.assertIn(b"/Height 40", data)
+                    continue
                 with Image.open(new) as image:
                     self.assertEqual(image.size, (80, 40))
                     if fmt in {"PNG", "HEIC", "WebP"}:

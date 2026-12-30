@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Фотогрань — пакетный конвертер фотографий HEIC, JPEG, PNG, WebP и BMP."><link rel="icon" href="images/fotogran.svg" type="image/svg+xml"><title>Fotogran — Фотогрань</title><style>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Фотогрань — пакетный конвертер фотографий с офлайн-реставрацией портретов и экспортом в PDF."><link rel="icon" href="images/fotogran.svg" type="image/svg+xml"><title>Fotogran — Фотогрань</title><style>
 :root{color-scheme:light dark;--bg:#f1f3f8;--panel:#fff;--fg:#192335;--muted:#4c5d75;--line:#cbd2e0;--accent:#5342c7}
 @media(prefers-color-scheme:dark){:root{--bg:#141925;--panel:#1e2534;--fg:#f0f3f9;--muted:#aebbd0;--line:#343e53;--accent:#b4a9ff}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,sans-serif}main,nav,footer{max-width:1060px;margin:auto;padding:24px}a{color:var(--accent)}nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}nav strong{font-size:20px}nav a{text-decoration:none}header{border-radius:24px;color:white}header p{color:#f3edff}h1{font-size:clamp(44px,9vw,78px);line-height:1.04;margin:12px 0;letter-spacing:-.05em}h2{font-size:27px;margin:36px 0 16px}.eyebrow{font-size:13px;font-weight:600;text-transform:uppercase}.button{background:#fff;color:#392f91;text-decoration:none;padding:12px 22px;border-radius:10px;font-weight:700;margin:12px 0}header small{display:block;color:#f3edff}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}.feature{padding:20px;border:1px solid var(--line);background:var(--panel);border-radius:14px}.feature h3{margin:0 0 8px;font-size:18px}.feature p{margin:0;color:var(--muted)}footer{color:var(--muted);border-top:1px solid var(--line);font-size:14px}a:focus-visible{outline:3px solid #e8ab42;outline-offset:4px}li{margin:6px 0}.formats{display:flex;gap:8px;flex-wrap:wrap}.formats span{padding:5px 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-weight:600}@media(max-width:500px){main,nav,footer{padding:16px}}
@@ -35,25 +35,26 @@ header p{max-width:530px;font-size:clamp(16px,2vw,19px);line-height:1.55;margin:
 <main>
 <header>
   <div>
-    <div class="eyebrow">Версия 2.1.6 · Windows x64</div>
+    <div class="eyebrow">Версия 2.2.7 · Windows x64</div>
     <h1>Фотогрань</h1>
-    <p>Меняйте формат целого альбома за один раз. Мия поможет подготовить снимки к печати. Сравните результат с оригиналом до сохранения.</p>
+    <p>Восстанавливайте старые портреты вместе с Мией без интернета. Меняйте формат целого альбома или сохраняйте каждое фото в PDF.</p>
     <a class="button" href="https://github.com/13uuu/Fotogran/releases/latest"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"><path d="M10 2v10m-4-4 4 4 4-4M3 13v4h14v-4"/></svg>Скачать Фотогрань</a>
     <small>Фотографии остаются на вашем компьютере.</small>
   </div>
   <div class="mia"><img src="images/mia-welcome.gif" alt="Мия машет рукой" width="240" height="184"><span>Привет, я Мия!</span></div>
 </header>
-<section><h2>Интерфейс программы</h2><figure><img class="screenshot" src="images/main-2.1.6.png" alt="Главное окно Fotogran 2.1.6 в тёмной теме" width="1020" height="710" loading="lazy"><figcaption>Настройки конвертации, предпросмотр и индикатор обработки.</figcaption></figure></section>
-<section><h2>Поддерживаемые форматы</h2><div class="formats"><span>HEIC / HEIF</span><span>JPEG</span><span>PNG</span><span>WebP</span><span>BMP</span></div><p>Для HEIC и WebP требуется поддержка соответствующих кодеков. При запуске исходников HEIC обеспечивается библиотекой pillow-heif.</p></section>
+<section><h2>Интерфейс программы</h2><figure><img class="screenshot" src="images/main-2.2.7.png" alt="Главное окно Fotogran 2.2.7 в тёмной теме" width="1020" height="710" loading="lazy"><figcaption>Предпросмотр реставрации портрета Грейс Хоппер. Пробел в полноэкранном режиме переключает результат и оригинал.</figcaption></figure></section>
+<section><h2>Поддерживаемые форматы</h2><div class="formats"><span>HEIC / HEIF</span><span>JPEG</span><span>PNG</span><span>WebP</span><span>BMP</span><span>PDF · экспорт</span></div><p>Один снимок — один PDF. Поворот камеры учитывается автоматически, прозрачные области становятся белыми.</p></section>
 <section><h2>Возможности</h2><div class="grid">
 <article class="feature"><h3>Одно фото или папка</h3><p>Поиск фотографий во вложенных папках и фильтрация по входному формату.</p></article>
 <article class="feature"><h3>ИИ для печати</h3><p>Мия смягчает следы сжатия JPEG и зерно, делает размытые контуры чётче. «Предпросмотр с ИИ» позволяет сравнить снимки в исходном разрешении.</p></article>
+<article class="feature"><h3>Реставрация портретов</h3><p>Мия сверяет положение глаз и губ. Если черты сместились, остаётся общая обработка кадра. Перед печатью проверьте сходство с оригиналом.</p></article>
 <article class="feature"><h3>Предпросмотр</h3><p>Откройте фото на весь экран по клику или F11. Приближайте детали колёсиком и перемещайте снимок мышью.</p></article>
 <article class="feature"><h3>Без перезаписи</h3><p>Программа предупреждает о совпадении форматов и имён. Если имя занято, копия получает номер.</p></article>
 <article class="feature"><h3>Параллельная обработка</h3><p>До трёх рабочих потоков, индикатор прогресса, скорость и подробности ошибок.</p></article>
 <article class="feature"><h3>Структура каталогов</h3><p>В подпапке «Конвертация» сохраняется структура исходного альбома.</p></article>
 <article class="feature"><h3>Темы и обновления</h3><p>Светлая и тёмная темы. В установленной версии доступны инструменты обновления через GitHub.</p></article>
 </div></section><section><h2>Как установить</h2><ol><li>Откройте <a href="https://github.com/13uuu/Fotogran/releases/latest">последний релиз</a>.</li><li>Скачайте EXE-установщик Windows x64 из Assets.</li><li>Запустите его и следуйте указаниям мастера.</li></ol><p><a href="https://github.com/13uuu/Fotogran/blob/main/docs/USER_GUIDE.md">Руководство пользователя</a> · <a href="https://github.com/13uuu/Fotogran/blob/main/CHANGELOG.md">История изменений</a></p></section>
-<section><h2>Исходный код</h2><p>В исходники Fotogran 2.1.6 входят конвертер, модуль обновлений и сценарий сборки для Windows. Инструкции по запуску и сборке доступны в <a href="https://github.com/13uuu/Fotogran#запуск-из-исходного-кода">README</a>.</p></section>
+<section><h2>Исходный код</h2><p>В исходники Fotogran 2.2.7 входят конвертер, модуль обновлений и сценарий сборки для Windows. Инструкции по запуску и сборке доступны в <a href="https://github.com/13uuu/Fotogran#запуск-из-исходного-кода">README</a>.</p></section>
 <section><h2>Обратная связь</h2><p><a href="https://github.com/13uuu/Fotogran/issues/new/choose">Сообщить об ошибке или предложить улучшение</a>.</p></section></main>
 <footer>Fotogran · Разработчик <a href="https://github.com/13uuu">13uuu</a> · При поддержке OpenAI Codex.</footer></body></html>

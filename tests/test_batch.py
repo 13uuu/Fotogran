@@ -1,4 +1,5 @@
 """Проверки очереди, остановки, записи и подготовки снимков."""
+from io import BytesIO
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -126,11 +127,53 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(pc.prepare_pixels(image, True)[0].getpixel((0, 0)), (255, 0, 0, 0))
         self.assertEqual(pc.prepare_pixels(image, False)[0].getpixel((0, 0)), (255, 255, 255))
 
+    def test_pdf_output_only_preserves_album_and_existing_documents(self):
+        self.assertIn("PDF", pc.SAVE_FORMATS)
+        self.assertNotIn("PDF", pc.INPUT_FORMATS)
+        album = self.root / "Семья"
+        album.mkdir()
+        (album / "скан.pdf").write_bytes(b"old")
+        source = album / "кадр.png"
+        Image.new("RGBA", (300, 150), (255, 0, 0, 0)).save(source)
+        other = self.root / "photo.jpg"
+        Image.new("RGB", (72, 48), "red").save(other)
+        files, errors = pc.scan_folder(self.root, self.out, Event())
+        self.assertEqual(errors, [])
+        self.assertCountEqual(files, [source, other])
+        batch = pc.Batch(tuple(files), self.root, self.out, "PDF", ())
+        done = self.out / "Семья" / "кадр.pdf"
+        done.parent.mkdir(parents=True)
+        done.write_bytes(b"previous")
+        self.assertEqual(batch.check_outputs(), (0, [done]))
+        batch.run_worker()
+        self.assertEqual(batch.errors, [])
+        self.assertEqual(batch.converted, 2)
+        self.assertEqual(done.read_bytes(), b"previous")
+        self.assertTrue((self.out / "photo.pdf").is_file())
+        pdf = done.with_name("кадр (2).pdf").read_bytes()
+        self.assertTrue(pdf.startswith(b"%PDF-"))
+        self.assertIn(b"/Count 1", pdf)
+        self.assertIn(b"/MediaBox [ 0 0 72.0 36.0 ]", pdf)
+        with Image.open(BytesIO(pdf[pdf.index(b"\xff\xd8"):])) as embedded:
+            self.assertEqual(embedded.size, (300, 150))
+            self.assertEqual(embedded.getpixel((5, 5)), (255, 255, 255))
+
+    def test_pdf_rotates_before_export(self):
+        photo = self.root / "portrait.jpg"
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new("RGB", (150, 300), "teal").save(photo, exif=exif)
+        output = pc.convert_image(photo, Path(photo.name), self.out, "PDF")
+        data = output.read_bytes()
+        self.assertIn(b"/Width 300", data)
+        self.assertIn(b"/Height 150", data)
+        self.assertIn(b"/MediaBox [ 0 0 72.0 36.0 ]", data)
+
     def test_round_trip_all_available_formats(self):
         source = self.root / "photo.png"
         Image.new("RGBA", (64, 40), (60, 20, 120, 80)).save(source)
         for target in pc.SAVE_FORMATS:
-            if target == "PNG":
+            if target == "PNG" or target not in pc.INPUT_FORMATS:
                 continue
             with self.subTest(target=target):
                 encoded = pc.convert_image(source, Path(source.name), self.out, target)

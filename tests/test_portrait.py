@@ -19,14 +19,41 @@ class PortraitTests(unittest.TestCase):
         points[2] += 92j
         self.assertIsNone(portrait._alignment(points))
 
+    def test_local_drift_rejected_even_when_detector_misses_it(self):
+        with Image.open(Path(__file__).with_name("grace_hopper.jpg")) as photo:
+            face = portrait._warp(photo, (512, 512), *portrait._alignment(next(portrait._faces(photo))))
+        blurred = face.filter(ImageFilter.GaussianBlur(4))
+        points = portrait._TEMPLATE
+        with patch.object(portrait, "_faces", return_value=[points]):
+            self.assertTrue(portrait._features_aligned(blurred, face))
+            for x, y in ((193, 240), (319, 240), (256, 371)):
+                with self.subTest(x=x):
+                    bad = face.copy()
+                    bad.paste(face.crop((x-86, y-62, x+38, y+62)), (x-62, y-62))
+                    self.assertFalse(portrait._features_aligned(blurred, bad))
+            blank = Image.new("RGB", face.size, "gray")
+            self.assertFalse(portrait._features_aligned(blank, blank))
+
+    def test_uncertain_landmarks_leave_scene_untouched(self):
+        face = Image.new("RGB", (512, 512), "red")
+        base = Image.new("RGB", face.size, "green")
+        points = portrait._TEMPLATE
+        for after in ([], [(points[0]+22j, *points[1:])], [(*points[:4], points[4]+24)]):
+            output = base.copy()
+            with patch.object(portrait, "_faces", side_effect=[[points], after]), \
+                    patch.object(portrait, "_model", return_value=lambda crop: face):
+                portrait._restore_face(face, output, 1, 0)
+            self.assertEqual(output.tobytes(), base.tobytes())
+
     def test_blurred_face_reaches_generator_and_keeps_dimensions(self):
         with Image.open(Path(__file__).with_name("grace_hopper.jpg")) as image:
             photo = image.crop((94, 25, 418, 349)).filter(ImageFilter.GaussianBlur(2.4))
         progress = []
         initial = photo.tobytes()
-        with patch.object(portrait, "_restore_face", wraps=portrait._restore_face) as apply:
+        with patch.object(portrait, "_warp", wraps=portrait._warp) as warp:
             output = print_ai.enhance(photo, progress.append, restore=True)
-        apply.assert_called_once()
+        # Маска переносится обратно только после успешной проверки лица.
+        self.assertTrue(any(call.args[0].mode == "L" for call in warp.call_args_list))
         self.assertEqual(photo.tobytes(), initial)
         self.assertEqual(output.size, photo.size)
         self.assertEqual(progress, sorted(progress))

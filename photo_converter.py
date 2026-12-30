@@ -43,7 +43,7 @@ APP_ID = "Fotogran.PhotoConverter"
 APP_HEADING = "Конвертация фото"
 APP_AUTHOR = "13uuu"
 APP_SUPPORT = "OpenAI Codex"
-APP_VERSION = "2.1.6"
+APP_VERSION = "2.2.7"
 ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 FORMATS = {
     "HEIC": ("HEIF", (".heic", ".heif"), {"quality": 90}),
@@ -51,9 +51,11 @@ FORMATS = {
     "PNG": ("PNG", (".png",), {}),
     "WebP": ("WEBP", (".webp",), {"quality": 90, "method": 4}),
     "BMP": ("BMP", (".bmp",), {}),
+    "PDF": ("PDF", (".pdf",), {"resolution": 300, "quality": 95, "subsampling": 0}),
 }
+INPUT_FORMATS = tuple(name for name in FORMATS if name != "PDF")
 EXTENSION_FORMAT = {
-    suffix: name for name, (_, suffixes, _) in FORMATS.items() for suffix in suffixes
+    suffix: name for name in INPUT_FORMATS for suffix in FORMATS[name][1]
 }
 PHOTO_PATTERNS = tuple(
     f"*{suffix}" for extension in EXTENSION_FORMAT for suffix in (extension, extension.upper())
@@ -315,7 +317,10 @@ def convert_image(
                 options.update(quality=95, subsampling=0)
             if target in {"JPEG", "PNG", "BMP"} and image.info.get("dpi"):
                 options["dpi"] = image.info["dpi"]
-        if target != "BMP":
+        if target == "PDF":
+            # Pillow иначе подставляет в заголовок имя временного файла.
+            options.update(title=source.stem, creator=APP_NAME)
+        elif target != "BMP":
             if icc:
                 options["icc_profile"] = icc
             if image.info.get("exif"):
@@ -1285,8 +1290,8 @@ class MiaWelcome(Sheet):
         self.art.pack(pady=(4, 2))
         ttk.Label(self, text="Привет, я Мия!", style="Heading.TLabel").pack()
         ttk.Label(
-            self, text='Попробуй новый режим "ИИ". Я подберу идеальные настройки '
-                       'для лучшего качества твоих фото. Начнем?',
+            self, text='Я научилась восстанавливать портреты без интернета. '
+                       'А теперь любое фото можно сохранить в PDF. Попробуем?',
             style="Note.TLabel", justify="center", wraplength=304,
         ).pack(pady=(8, 18))
         self.start = ttk.Button(self, text="Поехали!", style="Primary.TButton",
@@ -1935,7 +1940,7 @@ class ConverterApp:
         ttk.Label(formats, text="Выходной", style="Note.TLabel").grid(
             row=0, column=1, sticky="w", padx=(4, 0)
         )
-        self.from_box = FormatButton(formats, self, self.from_format, (AUTO, *FORMATS), self.apply_filter)
+        self.from_box = FormatButton(formats, self, self.from_format, (AUTO, *INPUT_FORMATS), self.apply_filter)
         self.from_box.grid(row=1, column=0, sticky="ew", padx=(0, 4), pady=(4, 0))
         self.to_box = FormatButton(formats, self, self.to_format, SAVE_FORMATS)
         self.to_box.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=(4, 0))

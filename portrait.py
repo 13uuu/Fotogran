@@ -102,7 +102,7 @@ def _alignment(points):
     a /= sum(abs(q-center)**2 for q in _TEMPLATE)
     b = target - a*center
     # Не подставляем фронтальное лицо в профиль или при неверной разметке.
-    if abs(a) < 0.08 or max(abs(a*q+b-p) for p, q in zip(points, _TEMPLATE)) > 50*abs(a):
+    if abs(a) < 0.08 or max(abs(a*q+b-p) for p, q in zip(points, _TEMPLATE)) > 32*abs(a):
         return None
     return a, b
 
@@ -119,14 +119,67 @@ def _match_tone(prediction, reference, radius):
     return ImageChops.add(prediction, change, offset=-128)
 
 
+def _match_features(reference, candidate):
+    """Сравниваем контуры при разной резкости и освещении. Шаг равен 4 пикселям лица."""
+    def contours(image):
+        small = image.convert("L").reduce(4).filter(ImageFilter.GaussianBlur(1.2))
+        return ImageChops.subtract(small, small.filter(ImageFilter.GaussianBlur(4)), offset=128)
+
+    def normalized(image):
+        values = image.tobytes()
+        mean = sum(values) / len(values)
+        norm = math.sqrt(max(1, math.sumprod(values, values) - len(values)*mean*mean))
+        return values, mean, norm
+
+    target = contours(candidate)
+    w, h = target.size
+    area = (5, 5, w-5, h-5)
+    src, avg, norm = normalized(contours(reference).crop(area))
+    best = -2
+    for y in range(-5, 6):
+        for x in range(-5, 6):
+            tile, m, n = normalized(target.crop((5+x, 5+y, w-5+x, h-5+y)))
+            score = (math.sumprod(src, tile) - len(src)*avg*m) / (norm*n)
+            if x == y == 0:
+                center = score
+            if score > best:
+                best, shift = score, math.hypot(x, y)
+    return center, best-center, shift
+
+
+def _features_aligned(original, prediction):
+    """Проверяем одно и то же лицо до переноса деталей на исходный снимок."""
+    def landmarks(image):
+        return min(_faces(image), key=lambda pts: abs(pts[2]-_TEMPLATE[2]), default=None)
+
+    before, after = landmarks(original), landmarks(prediction)
+    if not before or not after:
+        return False
+    if any(abs(p-q) > 18 or abs(p-t) > 40 for p, q, t in zip(before, after, _TEMPLATE)):
+        return False
+
+    # Отдельно проверяем глаза, уголки и середину рта на локальный сдвиг.
+    for point in (before[0], before[1], before[3], before[4], (before[3]+before[4])/2):
+        x, y = round(point.real), round(point.imag)
+        box = (x-68, y-68, x+68, y+68)
+        features = _match_features(original.crop(box), prediction.crop(box))
+        # Логистическая регрессия из tools/train_alignment.py, порог вероятности 0,5.
+        score = 6.18366941 + math.sumprod(features, (4.81306007, -1.34343705, -4.71071825))
+        if features[0] < 0.55 or score < 0:
+            return False
+    return True
+
+
 def _restore_face(source, output, a, b):
     crop = _warp(source, (512, 512), a, b)
     prediction = _model(1)(crop)
-    prediction = _match_tone(prediction, _warp(output, (512, 512), a, b), 21)
+    if not _features_aligned(crop, prediction):
+        return  # Оставляем общую реставрацию кадра без подмены черт лица.
+    prediction = _match_tone(prediction, _warp(output, (512, 512), a, b), 14)
     # Применяем мягкую маску только внутри портрета. Трансформируем лишь
     # его прямоугольник, чтобы не выделять весь кадр для каждого человека.
     mask = Image.new("L", (512, 512))
-    ImageDraw.Draw(mask).ellipse((99, 55, 413, 459), fill=196)
+    ImageDraw.Draw(mask).ellipse((99, 55, 413, 459), fill=184)
     mask = mask.filter(ImageFilter.GaussianBlur(25))
     center = a*(256+256j)+b
     radius = 256*abs(a)
