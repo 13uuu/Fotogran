@@ -169,7 +169,7 @@ def scan_folder(
 
 
 def preview_image(
-    path: Path, bounds: tuple[int, int] = (1400, 1000), auto: bool = False,
+    path: Path, bounds: tuple[int, int] = (1400, 1000), auto: bool = False, restore: bool = False,
 ) -> tuple[Image.Image, tuple[int, int]]:
     with Image.open(path) as original:
         orientation = original.getexif().get(274)
@@ -184,7 +184,7 @@ def preview_image(
         pixels, _ = prepare_pixels(original, keep_alpha=True)
         if auto:
             # Как при сохранении, оцениваем размытие в исходном разрешении.
-            pixels = print_ai.enhance(pixels, None, getattr(original, "quantization", None))
+            pixels = print_ai.enhance(pixels, None, getattr(original, "quantization", None), restore)
             pixels.thumbnail(bounds, RESAMPLE)
         return pixels, size
 
@@ -294,6 +294,7 @@ def existing_outputs(
 
 def convert_image(
     source: Path, relative: Path, output: Path, target: str, auto: bool = False, progress=None,
+    restore: bool = False,
 ) -> Path | None:
     encoder, extensions, defaults = FORMATS[target]
     with Image.open(source) as image:
@@ -307,7 +308,7 @@ def convert_image(
         pixels, icc = prepare_pixels(image, keep_alpha=target in {"PNG", "WebP", "HEIC"})
         options = defaults.copy()
         if auto:
-            pixels = print_ai.enhance(pixels, progress, getattr(image, "quantization", None))
+            pixels = print_ai.enhance(pixels, progress, getattr(image, "quantization", None), restore)
             if target == "JPEG":
                 # Сохраняем цветовую детализацию при повторном кодировании.
                 options.update(quality=95, subsampling=0)
@@ -706,6 +707,7 @@ class Batch:
     format: str
     scan_errors: tuple[str, ...]
     auto: bool = False
+    restore: bool = False
     started: float = field(default_factory=time.monotonic)
     workers: list[Future] = field(default_factory=list)
     stop: Event = field(default_factory=Event)
@@ -757,7 +759,7 @@ class Batch:
             try:
                 result = convert_image(
                     path, path.relative_to(self.base), self.output, self.format,
-                    self.auto, self.set_detail_progress,
+                    self.auto, self.set_detail_progress, self.restore,
                 )
             except Exception as error:
                 with self.lock:
@@ -1909,7 +1911,9 @@ class ConverterApp:
         self.to_box.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=(4, 0))
         ttk.Frame(controls, height=1, style="Line.TFrame").grid(row=6, column=0, sticky="ew")
 
+        self.restore = False
         self.ai_switch = AISwitch(controls, self, family)
+        self.restore_button = ttk.Button(self.ai_switch, command=self.toggle_restore, padding=(7, 5))
         self.ai_switch.grid(row=7, column=0, sticky="ew", pady=(2, 3))
         ttk.Frame(controls, height=1, style="Line.TFrame").grid(row=8, column=0, sticky="ew")
 
@@ -2397,14 +2401,31 @@ class ConverterApp:
     def preview_data(self):
         return self.ai_preview if self.show_ai else self.original_preview
 
+    def toggle_restore(self):
+        if (not self.ai_switch.enabled or self.batch or self.sheet or self.viewer or self.menu
+                or self.cover or self.closing or (self.preview_job and self.preview_job[2])):
+            return
+        self.restore = not self.restore
+        self.ai_preview = None
+        self.show_ai = False
+        self.refresh_ai_preview()
+
     def refresh_ai_preview(self, *, reveal=False):
+        if self.ai_switch.enabled:
+            self.restore_button.configure(text="✓ Реставрация" if self.restore else "Реставрация",
+                                          style="Primary.TButton" if self.restore else "TButton")
+            self.restore_button.place(relx=0.52, rely=0.5, anchor="center")
+        else:
+            self.restore = False
+            self.restore_button.place_forget()
         if not self.ai_switch.enabled or self.original_preview is None:
             self.ai_preview_button.grid_remove()
             self.ai_preview = None
             self.show_ai = False
             self.preview_heading.configure(text="Предпросмотр")
         else:
-            self.preview_heading.configure(text="Результат с ИИ" if self.show_ai else "Оригинал")
+            title = "Реставрация" if self.restore else "Результат с ИИ"
+            self.preview_heading.configure(text=title if self.show_ai else "Оригинал")
             self.ai_preview_button.configure(text="Показать оригинал" if self.show_ai else "Предпросмотр с ИИ")
             self.ai_preview_button.grid()
         self.update_dimensions()
@@ -2418,7 +2439,7 @@ class ConverterApp:
             self.show_ai = not self.show_ai
             self.refresh_ai_preview()
             return
-        job = self.aux.submit(preview_image, self.preview_path, (6000, 6000), True)
+        job = self.aux.submit(preview_image, self.preview_path, (6000, 6000), True, self.restore)
         self.preview_job = self.preview_path, job, True
         MiaProgress(self, preview=True)
 
@@ -2559,6 +2580,7 @@ class ConverterApp:
         self.start_button.configure(state="normal" if self.files and not busy else "disabled")
         self.ai_switch.configure(state="disabled" if self.batch else "normal",
                                  cursor="arrow" if self.batch else "hand2")
+        self.restore_button.configure(state="disabled" if self.batch else "normal")
         can_cancel = self.batch is not None and not self.batch.stop.is_set()
         self.cancel_button.configure(state="normal" if can_cancel else "disabled")
         self.prev_button.configure(state="normal" if self.index > 0 else "disabled")
@@ -2576,7 +2598,7 @@ class ConverterApp:
         base = self.source if self.source_is_folder else self.source.parent
         files = tuple(self.files)
         target = self.to_format.get()
-        self.batch = Batch(files, base, output, target, tuple(self.scan_errors), self.ai_switch.enabled)
+        self.batch = Batch(files, base, output, target, tuple(self.scan_errors), self.ai_switch.enabled, self.restore)
         self.check_job = self.aux.submit(self.batch.check_outputs)
         self.last_report = None
         self.progress_target = 0

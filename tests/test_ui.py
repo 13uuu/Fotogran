@@ -332,6 +332,39 @@ class InterfaceTests(unittest.TestCase):
         for button in (app.start_button, app.cancel_button):
             self.assertGreaterEqual(bottom-button.winfo_rooty()-button.winfo_height(), 12)
 
+    def test_restoration_preview_matches_batch_and_resets(self):
+        self.show_app()
+        app = self.app
+        path = self.folder / "портрет.png"
+        pc.Image.linear_gradient("L").rotate(30).convert("RGB").save(path)
+        app.choose_source(path, False)
+        self.wait_for(lambda: app.preview_loaded == path)
+        self.assertFalse(app.restore_button.winfo_ismapped())
+        app.ai_switch.set(True)
+        self.wait_for(lambda: app.restore_button.winfo_ismapped() and not app.ai_switch._transition)
+        app.restore_button.invoke()
+        self.assertTrue(app.restore)
+        self.assertIsNone(app.preview_job)
+        app.ai_preview_button.invoke()
+        app.sheet.started -= 3
+        self.wait_for(lambda: not app.sheet)
+        self.assertTrue(app.show_ai)
+        self.assertNotEqual(app.preview_data.tobytes(), app.original_preview.tobytes())
+        app.to_format.set("BMP")
+        app.start_button.invoke()
+        self.wait_for(lambda: isinstance(app.sheet, pc.MiaProgress))
+        app.sheet.started -= 3
+        self.wait_for(lambda: not app.batch and not app.sheet)
+        with pc.Image.open(app.output_folder() / "портрет.bmp") as result:
+            self.assertEqual(app.preview_data.tobytes(), result.tobytes())
+        app.restore_button.invoke()
+        self.assertFalse(app.show_ai)
+        self.assertIsNone(app.ai_preview)
+        app.restore_button.invoke()
+        app.ai_switch.set(False)
+        self.wait_for(lambda: not app.restore_button.winfo_ismapped())
+        self.assertFalse(app.restore)
+
     def test_explicit_ai_preview_and_compare_without_saving(self):
         self.show_app()
         app = self.app

@@ -9,7 +9,8 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageFilter, ImageStat
 
 ROOT = Path(__file__).resolve().parent
-MODELS = {"print": ("refine", 1377), "deblur": ("restore", 7460), "jpeg": ("deblock", 1377)}
+MODELS = {"print": ("refine", 1377), "deblur": ("restore", 7460), "jpeg": ("deblock", 1377),
+          "recover": ("restore", 7460)}
 LIBRARY = ROOT / ("print_sr.dll" if os.name == "nt" else "print_sr.so")
 STRIPE_PIXELS = 256 * 1024
 
@@ -31,11 +32,11 @@ def _model(name):
 
 def _details(gray, size, progress, model):
     predict, weights = _model(model)
-    deblur = model == "deblur"
+    upscale = model in ("deblur", "recover")
     w, h = gray.size
     rows = max(1, STRIPE_PIXELS // w)
     src = gray.tobytes()
-    dst = bytearray((4 if deblur else 1)*w*h)
+    dst = bytearray((4 if upscale else 1)*w*h)
     buf = (ctypes.c_ubyte * len(dst)).from_buffer(dst)
 
     def stripe(top):
@@ -54,7 +55,7 @@ def _details(gray, size, progress, model):
             for bottom in pool.map(stripe, range(0, h, rows)):
                 if progress:
                     progress(bottom / h)
-    if not deblur:
+    if not upscale:
         return Image.frombuffer("L", gray.size, dst, "raw", "L", 0, 1)
     detail = Image.frombuffer("L", (2*w, 2*h), dst, "raw", "L", 0, 1)
     return detail.resize(size, Image.Resampling.LANCZOS)
@@ -110,7 +111,66 @@ def _reduce_noise(pixels, gray):
     return Image.composite(smooth, pixels, mask), Image.composite(low, gray, mask), True
 
 
-def enhance(pixels, progress=None, quantization=None):
+def _recovery_mask(gray, restore):
+    """Ищем мягкие контуры локально, чтобы резкий фон не скрыл их."""
+    if min(gray.size) < 48:
+        return None
+    sample = gray.filter(ImageFilter.GaussianBlur(0.94))
+
+    edges = ImageChops.difference(gray, sample)
+    if not restore:
+        histogram = edges.histogram()
+        # Не заменяем ветку для чистых снимков или резкой графики.
+        if histogram[0] > gray.width*gray.height/2 or sum(histogram[26:]) > gray.width*gray.height*0.02:
+            return None
+    peaks = edges.point([255 if v >= 26 else 0 for v in range(256)]).reduce(22)
+    del edges
+
+    def contrast(radius):
+        diff = ImageChops.difference(sample, sample.filter(ImageFilter.GaussianBlur(radius)))
+        # Сохраняем точность в тенях и ограничиваем вклад точечных бликов.
+        return diff.point([min(255, v*5) for v in range(256)]).reduce(22)
+
+    fine, wide = contrast(1.15), contrast(3.8)
+    weights = bytearray()
+    soft = count = 0
+    for a, b, peak in zip(fine.tobytes(), wide.tobytes(), peaks.tobytes()):
+        ratio = a / max(b, 1)
+        if b >= 15:
+            count += 1
+            if ratio < 0.192 and peak < 5:
+                soft += 1
+        weight = max(0, min(1, (0.26-ratio)*12))
+        if restore:
+            weight = 0.35 + 0.65*weight
+        weights.append(round(255 * weight * max(0, 1 - peak/8)))
+    if not restore and (soft < 4 or soft < 0.43*count):
+        return None
+    mask = Image.frombytes("L", fine.size, bytes(weights))
+    return mask.resize(gray.size, Image.Resampling.BILINEAR,
+                       box=(0, 0, gray.width/22, gray.height/22))
+
+
+def _recover(pixels, gray, mask, progress, restore):
+    # Из каждого фрагмента 9×9 сеть предсказывает четыре поправки яркости.
+    # Опорное изображение и масштаб совпадают с использованными при обучении.
+    low = gray.resize(tuple(n//2 for n in gray.size), Image.Resampling.LANCZOS)
+    base = low.resize(gray.size, Image.Resampling.LANCZOS)
+    residual = _details(low, gray.size, progress, "recover")
+    gain = 0.64 if restore else 0.48
+    estimate = ImageChops.add(base, residual.point(
+        [128 + round(v*gain) for v in range(-128, 128)]), offset=-128)
+    del low, base, residual
+    # Приглушаем цветное зерно. Прозрачные границы не размываем.
+    if pixels.mode == "RGB":
+        smooth = pixels.filter(ImageFilter.GaussianBlur(1.0))
+        pixels = Image.composite(smooth, pixels, mask)
+        gray = smooth.convert("L")
+    delta = ImageChops.subtract(estimate, gray, offset=128)
+    return pixels, Image.composite(delta, Image.new("L", gray.size, 128), mask)
+
+
+def enhance(pixels, progress=None, quantization=None, restore=False):
     size = pixels.size
     gray = pixels.convert("L")
     if pixels.mode == "RGBA":
@@ -128,14 +188,21 @@ def enhance(pixels, progress=None, quantization=None):
     # Первый коэффициент таблицы JPEG описывает шаг квантования средней
     # яркости блока 8×8. При крупном шаге резкость подчеркнула бы сетку.
     table = (quantization or {}).get(0)
-    if strength > 0.24:
+    mask = None
+    if medium < 0.60 and wide < 0.45 and (restore or strength < 0.52):
+        mask = _recovery_mask(gray, restore)
+    if mask is not None:
+        pixels, detail = _recover(pixels, gray, mask, report, restore)
+        del mask
+        gain, limit = 1, 38 if restore else 26
+    elif strength > 0.24:
         # При обучении радиус размытия составляет около одного шага сети.
         scale = 1.15 + 1.8 * medium + 5.25 * wide**2
         coarse = gray.resize(tuple(round(n/scale) for n in size), Image.Resampling.LANCZOS)
         detail = _details(coarse, size, report, "deblur")
         del coarse
         detail = detail.filter(ImageFilter.GaussianBlur(0.2 * scale))
-        gain = min(0.73, strength)
+        gain = min(0.82 if restore else 0.73, strength)
         limit = 6 + round(42 * strength)
     elif table and table[0] >= 8 and not denoised and (table[0] >= 11 or fine == 0):
         detail = _details(gray, size, report, "jpeg")

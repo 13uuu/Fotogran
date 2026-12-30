@@ -158,6 +158,24 @@ class PrintTests(unittest.TestCase):
             draw.ellipse((x, 30, x+44, 268), fill="#492d30")
         return reference
 
+    def test_recover_noisy_blur_on_odd_sized_photo(self):
+        ref = self.pattern().crop((0, 0, 449, 299))
+        rng = random.Random(42)
+        grain = bytes(round(rng.gauss(128, 5)) for _ in range(ref.width * ref.height))
+        noise = Image.frombytes("L", ref.size, grain).convert("RGB")
+        image = ImageChops.add(ref.filter(ImageFilter.GaussianBlur(1.7)), noise, offset=-128)
+        original = image.tobytes()
+        for restore in (False, True):
+            with patch.object(print_ai, "_model", wraps=print_ai._model) as model:
+                result = print_ai.enhance(image, restore=restore)
+                model.assert_called_once_with("recover")
+            self.assertEqual(result.size, ref.size)
+            self.assertLess(self.error(ref, result), self.error(ref, image) * 0.85)
+            self.assertEqual(image.tobytes(), original)
+        image.putalpha(noise.convert("L"))
+        result = print_ai.enhance(image, restore=True)
+        self.assertEqual(result.getchannel("A").tobytes(), grain)
+
     def test_blurred_jpeg_recovers_detail_and_matches_saved_png(self):
         reference = self.pattern()
         source = self.folder / "soft.jpg"
