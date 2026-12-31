@@ -108,7 +108,7 @@ function head(p) {
     oval(49,17,8,10,skin,2.4) +
     path('M-49 6 Q-48 -40 -3 -42 Q51 -45 51 9 C57 59 -48 60 -49 12Z',peach,2.7) +
     path('M-46 6 Q-39 -30 -5 -35 Q45 -29 49 9 C50 55 -45 56 -46 12Z','url(#face)') +
-    expression(p) +
+    expression(p) + (p.medical ? mask() : '') +
     path(bangs,'url(#hair)',2.85) +
     path('M-50 -19 Q-36 -58 -1 -48 Q21 -56 45 -29 Q22 -43 -1 -40 Q-28 -49 -50 -19','#ae7af6') +
     line('M-11 -39 Q9 -17 32 -17 M-24 -37 Q-26 -22 -39 -16',3,'#a974eb') +
@@ -189,7 +189,47 @@ function thought(t) {
     star(98,-17,8*bulb,'#ffcb58',t*48)
 }
 
-function scene(t, hello) {
+function mask() {
+  return line('M-44 15 L-28 31 M47 14 L30 31 M-42 31 L-25 41 M43 29 L27 41',2.4,white) +
+    path('M-31 26 Q-18 25 0 20 Q17 25 32 26 L28 40 Q2 59 -27 40Z','#94e3f5',2.4) +
+    line('M-27 28 Q0 20 28 28',2.8,'#e6fcff') +
+    line('M-21 32 Q0 37 22 32 M-17 37 Q0 43 18 37',1.8,'#4ba9ce') +
+    line('M-18 40 Q0 46 18 40',1.6,'#cff9ff')
+}
+
+// Запястье и манжета движутся вместе. Захват второй руки привязан к краю перчатки.
+function gloves(t,p) {
+  const grip = between(t,0,.24,.68,.96)
+  const pull = keys(t,[[0,0],[.24,0],[.64,19],[.72,-2],[.82,1],[.94,0]])
+  const think = between(t,.91,1.42,3.54,4)
+  const leftX = -38+9*think
+  const leftY = 56+13*think+1.6*sin(t*3)
+  const cuff = 12+pull
+  const left = group(leftX,leftY,69*think,1,
+    path('M-12 0 C-25 16 -18 29 -2 29 Q13 29 13 14 L11 0Z','url(#hood)',2.9) +
+    path('M-10 3 Q-15 -4 -16 -18 C-16 -23 -11 -23 -10 -19 L-9 -15 L-10 -25 C-10 -31 -4 -31 -4 -26 L-3 -18 L-3 -29 C-3 -34 4 -34 4 -29 L4 -18 L6 -26 C7 -31 13 -30 12 -24 L11 -12 L14 -16 C18 -20 23 -16 19 -11 L11 2Z','#92e5fa',2.4) +
+    line('M11 -12 Q5 -10 6 -5 M0 -28 v8 M-7 -25 l1 6',1.8,'#d9fcff') +
+    path(`M-12 -1 Q0 1 11 -2 L${cuff} 5 Q${cuff+1} 9 -12 9Z`,'#64c3ed',2.3) +
+    line(`M-9 2 Q-1 4 ${cuff-3} 5`,2,'#e1fcff') +
+    line('M-7 14 v4 M-1 14 v4',2,'#c7b5ff'))
+  const tipX = (leftX+cuff+13*(1-grip))*(1-think) + (9+p.x)*think
+  const tipY = (leftY+5)*(1-think) + (41+p.y+p.tap*.13)*think
+  const angle = -25+think*(34+p.tap*.35)
+  const rad = angle*Math.PI/180
+  const x = tipX+16*Math.cos(rad)-15*Math.sin(rad)
+  const y = tipY+16*Math.sin(rad)+15*Math.cos(rad)
+  const sleeve = path(`M${x-11} ${y} Q15 86 37 85 C55 84 58 67 ${x+10} ${y-5}Z`,'url(#hood)',2.9)
+  const right = group(x,y,angle,1,
+    path('M-10 3 Q-13 0 -12 -6 L-18 -13 C-21 -18 -15 -21 -12 -17 L-6 -11 Q-3 -15 2 -12 Q6 -14 10 -9 Q14 -5 10 2Z','#92e5fa',2.6) +
+    line('M-6 -11 l2 3 M2 -12 l2 3',1.8,'#459ecb') +
+    line('M-15 -15 l5 5',1.7,'#e1fcff') +
+    path('M-12 1 Q-2 2 11 -4 L14 5 Q5 11 -10 10Z','#64c3ed',2.3) +
+    line('M-8 4 Q2 5 9 0',2,'#e1fcff'))
+  const snap = pop(t-.66)*(1-ease(t,.87,1.1))
+  return left + sleeve + right + star(-13,47,9*snap,gold,-10)
+}
+
+function scene(t, hello, medical) {
   const idea = hello ? 0 : between(t,2,2.18,3.28,3.66)
   const joy = hello ? 1 : idea
   const glance = between(t,.12,.34,1.17,1.42) + between(t,1.69,1.82,2.15,2.35)
@@ -220,20 +260,26 @@ function scene(t, hello) {
   }
   const effects = star(-89,13,5+2*sin(t*4),'#80e7ff',t*90) +
     star(hello ? 93 : 80,hello ? -29 : 14,5+2*sin(t*4+1),gold,t*90)
-  const drawing = hoodie(p) + head(p) + (hello ? wave(p) : chin(p))
+  if (medical) {
+    p.medical = true
+    const look = between(t,0,.16,.76,1.18)
+    p.gazeY += 1.8*look
+    p.gazeX -= 1.5*look
+  }
+  const drawing = hoodie(p) + head(p) + (medical ? gloves(t,p) : hello ? wave(p) : chin(p))
   // Отбивка стикера следует за контуром в каждой позе.
   const contour = drawing.replace(/fill="(?!none)[^"]+"/g,'fill="#fffaff"')
     .replace(/stroke="(?!none)[^"]+"/g,'stroke="#fffaff"')
     .replace(/stroke-width="([.0-9]+)"/g, (_,width) => 'stroke-width="' + (Number(width)+3.6) + '"')
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W*3}" height="${H*3}" viewBox="0 0 ${W} ${H}" stroke-linecap="round" stroke-linejoin="round"><defs>${defs}</defs>` +
-    group(111,85,0,1,contour+drawing + effects + (hello ? hearts(t) : thought(t))) + '</svg>'
+    group(111,85,0,1,contour+drawing + effects + (hello ? hearts(t) : medical && t < .92 ? '' : thought(medical ? (t-.92)*1.26 : t))) + '</svg>'
 }
 
-async function render(hello) {
-  const name = hello ? 'welcome.webp' : 'thinking.webp'
+async function render(name) {
+  const hello = name === 'welcome.webp', medical = name === 'doctor.webp'
   const frames = []
   for (let i=0; i<FPS*seconds; i++) {
-    const svg = Buffer.from(scene(i/FPS,hello))
+    const svg = Buffer.from(scene(i/FPS,hello,medical))
     frames.push(await sharp(svg).resize(W,H).ensureAlpha().raw().toBuffer())
   }
   const raw = {width:W, height:H*frames.length, pageHeight:H, channels:4}
@@ -241,4 +287,9 @@ async function render(hello) {
     .webp({quality:89, smartSubsample:true, loop:0, effort:4, delay:frames.map(() => 1000/FPS)})
     .toFile(join(__dirname,'..','assets',name))
 }
-render(true).then(() => render(false))
+async function main() {
+  for (const name of ['welcome.webp','thinking.webp','doctor.webp']) {
+    if (!process.argv[2] || process.argv[2] === name) await render(name)
+  }
+}
+main()

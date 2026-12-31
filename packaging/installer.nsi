@@ -7,19 +7,24 @@ Name "Фотогрань"
 Caption "Фотогрань ${VERSION} | Установка"
 UninstallCaption "Фотогрань ${VERSION} | Удаление"
 BrandingText "Фотогрань  ·  13uuu"
-OutFile "Fotogran-Setup-${VERSION}-x64.exe"
+!ifdef UPDATE_ONLY
+    !define PACKAGE "Update"
+!else
+    !define PACKAGE "Setup"
+!endif
+OutFile "Fotogran-${PACKAGE}-${VERSION}-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\Fotogran"
 InstallDirRegKey HKCU "${APPKEY}" "InstallDir"
 RequestExecutionLevel user
 SetCompressor lzma
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${BASE_VERSION}.0"
 VIAddVersionKey /LANG=1049 "CompanyName" "13uuu"
 VIAddVersionKey /LANG=1049 "FileDescription" "Установщик Фотограни"
 VIAddVersionKey /LANG=1049 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=1049 "LegalCopyright" "© 13uuu"
 VIAddVersionKey /LANG=1049 "ProductName" "Фотогрань"
 VIAddVersionKey /LANG=1049 "ProductVersion" "${VERSION}"
-VIAddVersionKey /LANG=1049 "OriginalFilename" "Fotogran-Setup-${VERSION}-x64.exe"
+VIAddVersionKey /LANG=1049 "OriginalFilename" "Fotogran-${PACKAGE}-${VERSION}-x64.exe"
 
 !define MUI_ICON "app.ico"
 !define MUI_UNICON "app.ico"
@@ -34,6 +39,11 @@ VIAddVersionKey /LANG=1049 "OriginalFilename" "Fotogran-Setup-${VERSION}-x64.exe
 !define MUI_HEADERIMAGE_RIGHT
 !define MUI_HEADERIMAGE_BITMAP "modern-header.bmp"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "modern-wizard.bmp"
+!ifdef UPDATE_ONLY
+!define MUI_WELCOMEPAGE_TITLE "Обновление Фотограни"
+!define MUI_WELCOMEPAGE_TEXT "Версия ${VERSION} для установленной Фотограни ${UPDATE_FROM}.$\r$\n$\r$\nЗакройте Фотогрань и нажмите «Установить». В программе появится восстановление повреждённых фото. Установленные модели Мии сохранятся."
+!insertmacro MUI_PAGE_WELCOME
+!else
 !define MUI_WELCOMEPAGE_TITLE "Установка Фотограни"
 !define MUI_WELCOMEPAGE_TEXT "Версия ${VERSION} от 13uuu.$\r$\n$\r$\nФотогрань конвертирует фотографии в HEIC, JPEG, PNG, WebP, BMP и PDF.$\r$\n$\r$\nЗакройте Фотогрань и нажмите «Далее», чтобы начать установку."
 !insertmacro MUI_PAGE_WELCOME
@@ -41,6 +51,7 @@ VIAddVersionKey /LANG=1049 "OriginalFilename" "Fotogran-Setup-${VERSION}-x64.exe
 !define MUI_DIRECTORYPAGE_TEXT_TOP "Чтобы установить программу в указанную папку, нажмите «Установить». Чтобы выбрать другую папку, нажмите «Обзор»."
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW DarkDirectory
 !insertmacro MUI_PAGE_DIRECTORY
+!endif
 !define MUI_PAGE_HEADER_SUBTEXT "Дождитесь завершения установки."
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW DarkProgress
 !insertmacro MUI_PAGE_INSTFILES
@@ -76,6 +87,7 @@ FunctionEnd
 !insertmacro DarkTheme ""
 !insertmacro DarkTheme "un."
 
+!ifndef UPDATE_ONLY
 Function DarkDirectory
     SetCtlColors $mui.DirectoryPage "" "${MUI_BGCOLOR}"
     SetCtlColors $mui.DirectoryPage.Text "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
@@ -84,6 +96,8 @@ Function DarkDirectory
     SetCtlColors $mui.DirectoryPage.SpaceRequired "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
     SetCtlColors $mui.DirectoryPage.SpaceAvailable "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
 FunctionEnd
+
+!endif
 
 Function DarkFinish
     ; Иначе системная тема может нарисовать подпись флажка чёрным.
@@ -110,6 +124,41 @@ FunctionEnd
 
 Section "Фотогрань"
     !insertmacro CheckRunning
+    !ifdef UPDATE_ONLY
+    ReadRegStr $0 HKCU "${APPKEY}" "Version"
+    ReadRegStr $1 HKCU "${APPKEY}" "InstallDir"
+    ; 2.2.8 — предыдущая тестовая сборка с модулем восстановления.
+    ${If} $0 == "2.2.8"
+    ${AndIf} ${FileExists} "$INSTDIR\runtime\photo_recovery.py"
+        StrCpy $0 "${UPDATE_FROM}"
+    ${EndIf}
+    ${If} $0 == "${VERSION}"
+    ${OrIf} $0 == "${UPDATE_FROM}Beta"
+        StrCpy $0 "${UPDATE_FROM}"
+    ${EndIf}
+    ${If} $0 != "${UPDATE_FROM}"
+    ${OrIf} $1 != "$INSTDIR"
+    ${OrIfNot} ${FileExists} "$INSTDIR\Fotogran.exe"
+    ${OrIfNot} ${FileExists} "$INSTDIR\runtime\photo_converter.py"
+    ${OrIfNot} ${FileExists} "$INSTDIR\runtime\python313.dll"
+    ${OrIfNot} ${FileExists} "$INSTDIR\runtime\portrait.dll"
+    ${OrIfNot} ${FileExists} "$INSTDIR\runtime\onnxruntime.dll"
+    ${OrIfNot} ${FileExists} "$INSTDIR\runtime\assets\gfpgan.onnx"
+    ${OrIfNot} ${FileExists} "$INSTDIR\runtime\assets\general.onnx"
+    ${OrIfNot} ${FileExists} "$INSTDIR\runtime\assets\yunet.onnx"
+        MessageBox MB_OK|MB_ICONEXCLAMATION "Не найдена совместимая установка. Сначала установите полную версию ${UPDATE_FROM}." /SD IDOK
+        SetErrorLevel 1
+        Abort
+    ${EndIf}
+    SetOutPath "$INSTDIR\runtime\assets"
+    File "app\runtime\assets\doctor.webp"
+    SetOutPath "$INSTDIR\runtime"
+    File "app\runtime\photo_recovery.py"
+    File "app\runtime\fotogran_updates.py"
+    File "app\runtime\photo_converter.py"
+    SetOutPath "$INSTDIR"
+    File "app\Fotogran.exe"
+    !else
     SetOutPath "$INSTDIR"
     File /r /x "*.onnx" "app\*"
     SetOutPath "$INSTDIR\runtime\assets"
@@ -117,6 +166,7 @@ Section "Фотогрань"
     File "app\runtime\assets\*.onnx"
     SetCompress auto
     SetOutPath "$INSTDIR"
+    !endif
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     CreateShortcut "$SMPROGRAMS\Фотогрань.lnk" "$INSTDIR\Fotogran.exe"
     WriteRegStr HKCU "${APPKEY}" "InstallDir" "$INSTDIR"

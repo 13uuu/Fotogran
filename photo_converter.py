@@ -24,6 +24,7 @@ from tkinter import filedialog, font, simpledialog, ttk
 from PIL import Image, ImageCms, ImageDraw, ImageFilter, ImageGrab, ImageMath, ImageOps, ImageTk, features
 
 import print_ai
+import photo_recovery
 
 try:
     import fotogran_updates
@@ -43,7 +44,7 @@ APP_ID = "Fotogran.PhotoConverter"
 APP_HEADING = "Конвертация фото"
 APP_AUTHOR = "13uuu"
 APP_SUPPORT = "OpenAI Codex"
-APP_VERSION = "2.2.7"
+APP_VERSION = "2.2.9"
 ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 FORMATS = {
     "HEIC": ("HEIF", (".heic", ".heif"), {"quality": 90}),
@@ -1368,6 +1369,355 @@ class MiaProgress(Sheet):
         self.bar.coords(self.line, 4+262*left, 4, 4+262*right, 4)
 
 
+def find_photo_copies(folder, source, stop):
+    """Ищем читаемые совпадения имени. Содержимое исходного файла не требуется."""
+    stem = source.stem.casefold()
+    stems = {stem}
+    if stem.startswith("img_"):
+        number = stem[4:].removeprefix("e")
+        if number.isdigit():
+            stems.update(("img_" + number, "img_e" + number))
+    matches = []
+    skipped = 0
+
+    def inaccessible(error):
+        nonlocal skipped
+        skipped += 1
+
+    for directory, dirs, names in folder.walk(on_error=inaccessible):
+        if stop.is_set():
+            break
+        dirs[:] = [name for name in dirs if not (directory / name).is_junction()]
+        for name in names:
+            if stop.is_set():
+                break
+            base, ext = os.path.splitext(name.casefold())
+            if ext not in EXTENSION_FORMAT or not any(
+                base == key or base.startswith((key+" ", key+"(", key+"_", key+"-")) for key in stems
+            ):
+                continue
+            path = directory / name
+            try:
+                if path == source or path.is_symlink() or not path.is_file():
+                    continue
+                image, size = preview_image(path, bounds=(360, 165))
+            except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+                skipped += 1
+                continue
+            matches.append((path, image.copy(), size))
+            if len(matches) == 12:
+                return matches, skipped
+    return matches, skipped
+
+
+def save_recovered(source, folder, partial, embedded, progress, reference=None):
+    result = photo_recovery.recover(source, partial, embedded, progress, reference)
+    progress(78, "Сохраняю копию в PNG…")
+    pixels, icc = prepare_pixels(result.image, keep_alpha=True)
+    pixels.info.clear()  # Не переносим битые метаданные.
+    folder.mkdir(parents=True, exist_ok=True)
+    name = folder / (source.stem[:160] + " — восстановлено.png")
+    with tempfile.NamedTemporaryFile(dir=folder, suffix=".part", delete=False) as handle:
+        temp = Path(handle.name)
+    try:
+        pixels.save(temp, format="PNG", icc_profile=icc, compress_level=3)
+        progress(93, "Проверяю сохранённый файл…")
+        with Image.open(temp) as check:
+            check.verify()
+        size = pixels.size
+        pixels.thumbnail((384, 160), RESAMPLE)
+        path = publish_file(temp, name)
+    finally:
+        temp.unlink(missing_ok=True)
+    result.image = pixels
+    return path, size, result
+
+
+class RecoverySheet(Sheet):
+    TITLE = "Восстановление повреждённых фото"
+
+    def __init__(self, app):
+        super().__init__(app, self.TITLE)
+        self.source = None
+        self.reference = None
+        self.folder = Path.home() / "Pictures" / "Восстановленные фото"
+        self.partial = tk.BooleanVar(self, True)
+        self.embedded = tk.BooleanVar(self, True)
+        self.job = None
+        self.search_stop = None
+        self.result = None
+        self.body = ttk.Frame(self, style="Card.TFrame", padding=(16, 8, 16, 12))
+        self.body.pack(fill="both")
+        self.form()
+        self.present(self.choose)
+
+    def destroy(self):
+        # Освобождаем объекты Tk в потоке интерфейса до сборки циклических ссылок.
+        self.partial = self.embedded = self.picture = None
+        super().destroy()
+
+    def reset(self):
+        for widget in self.body.winfo_children():
+            widget.destroy()
+        self.picture = None
+
+    def note(self, text, style="Note.TLabel"):
+        label = ttk.Label(self.body, text=text, style=style, wraplength=410, justify="left")
+        label.pack(fill="x", pady=5)
+        return label
+
+    def track(self, value):
+        p = self.app.palette
+        self.bar = tk.Canvas(self.body, width=410, height=10, highlightthickness=0, bg=p["card"])
+        self.bar.pack(pady=(12, 6))
+        self.bar.create_line(4, 5, 406, 5, fill=p["button"], width=7, capstyle="round")
+        self.fill = self.bar.create_line(4, 5, 4+4.02*value, 5, fill=p["accent_hover"], width=7,
+                                         capstyle="round", state="normal" if value else "hidden")
+
+    def form(self):
+        self.reset()
+        if self.result:
+            self.source = self.reference = None
+        self.result = None
+        self.matches = []
+        self.choose = ttk.Button(self.body, text="Выбрать поврежденное фото", command=self.pick)
+        self.choose.pack(fill="x")
+        self.filename = self.note(short_path(self.source.name) if self.source else "Файл не выбран")
+        ttk.Separator(self.body).pack(fill="x", pady=(8, 10))
+        for choice, label in ((self.partial, "Сохранить уцелевшую часть кадра"),
+                              (self.embedded, "Искать встроенную миниатюру")):
+            ttk.Checkbutton(self.body, text=label, variable=choice, command=self.show_reference,
+                            style="Recovery.TCheckbutton").pack(anchor="w", pady=3)
+        self.sample = ttk.Button(self.body, command=self.pick_reference)
+        self.sample.pack(fill="x", pady=(8, 0))
+        self.show_reference()
+        self.note("Образец нужен, если пропал заголовок JPEG. Подойдёт снимок с той же камеры и тем же разрешением.")
+        self.note("Куда сохранить копию в PNG", "Card.TLabel")
+        self.destination = ttk.Button(self.body, command=self.pick_folder)
+        self.destination.pack(fill="x")
+        self.show_folder()
+        self.note("Возможны ошибки и потеря части кадра. Сохраните копию на исправный диск.")
+        self.track(0)
+        self.status = self.note("Можно начать" if self.source else "Ожидаю выбора файла")
+        row = ttk.Frame(self.body, style="Card.TFrame")
+        row.pack(fill="x", pady=(9, 0))
+        ttk.Button(row, text="Закрыть", command=self.dismiss).pack(side="left")
+        self.start = ttk.Button(row, text="Восстановить", style="Primary.TButton", command=self.run)
+        self.start.pack(side="right")
+        if not self.source:
+            self.start.state(["disabled"])
+        self.choose.focus_set()
+
+    def pick(self):
+        path = filedialog.askopenfilename(parent=self.app.root, title="Выберите поврежденное фото",
+                                          filetypes=[("Все файлы", "*"), ("Фотографии", PHOTO_PATTERNS)])
+        if path:
+            self.source = Path(path)
+            self.reference = None
+            self.show_reference()
+            self.filename.configure(text=short_path(self.source.name))
+            self.status.configure(text="Можно начать")
+            self.start.state(["!disabled"])
+            self.start.focus_set()
+
+    def show_reference(self):
+        if not self.partial.get():
+            self.reference = None
+        label = "Добавить исправный JPEG как образец"
+        if self.reference:
+            label = "Убрать образец · " + short_path(self.reference.name, 25)
+        self.sample.configure(text=label, state="normal" if self.partial.get() and self.source else "disabled")
+
+    def pick_reference(self):
+        if self.reference:
+            self.reference = None
+        else:
+            path = filedialog.askopenfilename(parent=self.app.root, title="Исправный JPEG с той же камеры",
+                                              filetypes=[("JPEG", ("*.jpg", "*.jpeg", "*.jpe")), ("Все файлы", "*")])
+            if not path:
+                return
+            if Path(path) == self.source:
+                self.status.configure(text="Выберите другой, исправный JPEG.")
+                return
+            self.reference = Path(path)
+        self.status.configure(text="Можно начать")
+        self.show_reference()
+
+    def show_folder(self):
+        text = short_path(self.folder)
+        while len(text) > 5 and self.app.path_font.measure(text) > 350:
+            text = text[:3] + "…" + text[5:]
+        self.destination.configure(text=text)
+
+    def pick_folder(self):
+        path = filedialog.askdirectory(parent=self.app.root, title="Куда сохранить восстановленное фото",
+                                       initialdir=str(self.folder), mustexist=True)
+        if path:
+            self.folder = Path(path)
+            self.show_folder()
+
+    def run(self):
+        if self.job or not self.source or self.closing:
+            return
+        self.reset()
+        self.art = MiaSticker(self, "doctor.webp")
+        self.art.pack(before=self.body, pady=(2, 8))
+        self.art.focus_set()
+        ttk.Label(self.body, text="Мия восстанавливает фото", style="Heading.TLabel").pack()
+        self.track(0)
+        self.status = ttk.Label(self.body, style="Note.TLabel", text="Читаю файл…")
+        self.status.pack(pady=5)
+        self.started = time.monotonic()
+        self.steps = SimpleQueue()
+        self.stage = (0, "Читаю файл…")
+        self.shown = 0
+        self.next_step = 0
+        steps = self.steps
+        self.job = self.app.aux.submit(save_recovered, self.source, self.folder, self.partial.get(),
+                                       self.embedded.get(), lambda value, text: steps.put((value, text)),
+                                       self.reference)
+
+    def tick(self):
+        if self.job is None:
+            return
+        if self.search_stop is not None:
+            self.finish_search()
+            return
+        elapsed = time.monotonic() - self.started
+        if elapsed >= self.next_step and not self.steps.empty():
+            self.stage = self.steps.get_nowait()
+            self.next_step = elapsed + .36
+        value, text = self.stage
+        self.shown += (value - self.shown) * .22
+        self.bar.itemconfigure(self.fill, state="normal")
+        self.bar.coords(self.fill, 4, 5, 4+4.02*self.shown, 5)
+        self.status.configure(text=f"{text}   {round(self.shown)} %")
+        if not self.job.done() or not self.steps.empty() or elapsed < max(2.6, self.next_step):
+            return
+        job, self.job = self.job, None
+        self.art.destroy()
+        self.reset()
+        try:
+            self.result, (width, height), result = job.result()
+        except Exception as error:
+            self.report = f"Фотогрань {APP_VERSION} · восстановление\n"
+            if isinstance(error, photo_recovery.RecoveryError):
+                self.report += error.report
+            else:
+                self.report += f"Этап {self.stage[0]} % · {type(error).__name__}"
+            self.note("Не удалось восстановить фото", "Heading.TLabel")
+            self.note(str(error)[:250], "Warning.TLabel")
+            if isinstance(error, OSError):
+                self.note("Проверьте доступ к файлам и свободное место в папке сохранения.")
+            else:
+                self.note("Оригинал остался без изменений.")
+            self.track(self.shown)
+            self.find_button = ttk.Button(self.body, text="Искать другие копии в папке…",
+                                          command=self.search_copies)
+            self.find_button.pack(fill="x", pady=(10, 0))
+        else:
+            self.picture = ImageTk.PhotoImage(result.image, master=self)
+            ttk.Label(self.body, image=self.picture, style="Card.TLabel").pack(pady=(0, 10))
+            self.note("Восстановлено частично" if result.partial else "Копия сохранена", "Heading.TLabel")
+            self.note(result.detail, "Warning.TLabel" if result.partial else "Success.TLabel")
+            self.note(f"PNG   ·   {width} × {height} пикс.\n{short_path(self.result, 88)}")
+            self.track(100)
+        self.status = self.note("Готово   ·   100 %" if self.result else "Обработка остановлена")
+        row = ttk.Frame(self.body, style="Card.TFrame")
+        row.pack(fill="x", pady=(9, 0))
+        ttk.Button(row, text="Закрыть", command=self.dismiss).pack(side="left")
+        again = ttk.Button(row, text="Ещё фото" if self.result else "К параметрам", command=self.form)
+        again.pack(side="left", padx=8)
+        again.focus_set()
+        if self.result:
+            ttk.Button(row, text="Открыть папку", command=lambda: self.open_result_folder(self.result.parent),
+                       style="Primary.TButton").pack(side="right")
+        else:
+            self.copy_button = ttk.Button(row, text="Скопировать диагностику",
+                                          style="Primary.TButton", command=self.copy_report)
+            self.copy_button.pack(side="right")
+
+    def copy_report(self):
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(self.report)
+        except tk.TclError:
+            self.status.configure(text="Буфер обмена занят. Попробуйте ещё раз.")
+        else:
+            self.status.configure(text="Скопировано без фото и имён файлов.", style="Success.TLabel")
+
+    def search_copies(self):
+        folder = filedialog.askdirectory(parent=self.app.root, title="Где искать другие копии фото?",
+                                         mustexist=True)
+        if not folder:
+            return
+        self.reset()
+        self.search_stop = Event()
+        self.art = MiaSticker(self, "doctor.webp")
+        self.art.pack(before=self.body, pady=(2, 8))
+        self.note("Ищу похожие имена в подпапках…", "Heading.TLabel")
+        self.note(short_path(folder))
+        ttk.Button(self.body, text="Остановить поиск", command=self.search_stop.set).pack(pady=8)
+        self.job = self.app.aux.submit(find_photo_copies, Path(folder), self.source, self.search_stop)
+
+    def finish_search(self):
+        if not self.job.done():
+            return
+        job, self.job = self.job, None
+        stopped = self.search_stop.is_set()
+        self.search_stop = None
+        self.art.destroy()
+        try:
+            self.matches, skipped = job.result()
+        except Exception:
+            self.form()
+            self.status.configure(text="Не удалось проверить папку. Проверьте доступ.", style="Warning.TLabel")
+            return
+        self.search_note = "Поиск остановлен." if stopped else "Поиск завершён."
+        if len(self.matches) == 12:
+            self.search_note = "Показаны первые 12 совпадений."
+        if skipped:
+            self.search_note += f" Не удалось прочитать — {skipped}."
+        self.show_match(0)
+
+    def show_match(self, index):
+        self.reset()
+        if self.matches:
+            path, image, (width, height) = self.matches[index]
+            self.note(f"Похожее имя · {index+1} из {len(self.matches)}", "Heading.TLabel")
+            self.picture = ImageTk.PhotoImage(image, master=self)
+            ttk.Label(self.body, image=self.picture, style="Card.TLabel").pack(pady=6)
+            self.note(f"{short_path(path, 90)}\n{width} × {height} пикс.")
+            self.note("Сверьте снимок по превью. У разных кадров может быть одно имя.")
+            row = ttk.Frame(self.body, style="Card.TFrame")
+            row.pack(fill="x", pady=6)
+            if len(self.matches) > 1:
+                ttk.Button(row, text="Следующее фото",
+                           command=lambda: self.show_match((index+1) % len(self.matches))).pack(side="left")
+            ttk.Button(row, text="Открыть папку", command=lambda: self.open_result_folder(path.parent),
+                       style="Primary.TButton").pack(side="right")
+        else:
+            self.note("Читаемых совпадений не найдено", "Heading.TLabel")
+        self.status = self.note(self.search_note)
+        ttk.Button(self.body, text="Искать в другой папке", command=self.search_copies).pack(fill="x", pady=5)
+        row = ttk.Frame(self.body, style="Card.TFrame")
+        row.pack(fill="x", pady=5)
+        ttk.Button(row, text="Закрыть", command=self.dismiss).pack(side="left")
+        ttk.Button(row, text="К параметрам", command=self.form).pack(side="right")
+
+    def open_result_folder(self, folder):
+        try:
+            open_folder(folder)
+        except OSError:
+            self.status.configure(text="Папка недоступна или перемещена.", style="Warning.TLabel")
+
+    def dismiss(self, accepted=False):
+        if self.search_stop is not None:
+            self.search_stop.set()
+        if self.job is None or self.search_stop is not None:
+            super().dismiss(accepted)
+
+
 class ProcessingDetails:
     def __init__(self, app: ConverterApp) -> None:
         self.dialog = Sheet(app, "Подробности обработки")
@@ -1896,11 +2246,14 @@ class ConverterApp:
         header.columnconfigure(1, weight=1)
         ttk.Label(header, image=self.brand_icon).grid(row=0, column=0, padx=(0, 11), sticky="w")
         ttk.Label(header, text=APP_HEADING, style="Title.TLabel").grid(row=0, column=1, sticky="w")
+        self.recovery_button = ttk.Button(header, style="Header.TButton", text="Восстановить поврежденное фото",
+                                          command=self.show_recovery)
+        self.recovery_button.grid(row=0, column=2, sticky="e", padx=(0, 8))
         ttk.Button(header, style="Header.TButton", text="О программе", command=self.show_about).grid(
-            row=0, column=2, sticky="e", padx=(0, 8)
+            row=0, column=3, sticky="e", padx=(0, 8)
         )
         self.theme_button = ttk.Button(header, style="Header.TButton", width=14, command=self.toggle_theme)
-        self.theme_button.grid(row=0, column=3, sticky="e")
+        self.theme_button.grid(row=0, column=4, sticky="e")
 
         main = ttk.Frame(root, padding=(26, 0, 26, 18))
         self.main = main
@@ -2224,6 +2577,10 @@ class ConverterApp:
         style.configure("TLabel", background=p["bg"], foreground=p["text"], font=(family, 10))
         style.configure("Title.TLabel", font=(family, 24, "bold"))
         style.configure("Card.TLabel", background=p["card"])
+        style.configure("Recovery.TCheckbutton", background=p["card"], foreground=p["text"],
+                        font=(family, 10), indicatorbackground=p["button"], indicatorforeground=p["text"])
+        style.map("Recovery.TCheckbutton", background=[("active", p["card"])],
+                  indicatorbackground=[("selected", p["accent"])], indicatorforeground=[("selected", "#ffffff")])
         style.configure("Heading.TLabel", background=p["card"], font=(family, 12, "bold"))
         style.configure("Note.TLabel", background=p["card"], foreground=p["muted"])
         style.configure("Success.TLabel", background=p["card"], foreground=p["success"])
@@ -2612,7 +2969,7 @@ class ConverterApp:
 
     def update_controls(self) -> None:
         busy = self.scan_job is not None or self.batch is not None
-        for button in (self.file_button, self.folder_button, self.out_button):
+        for button in (self.file_button, self.folder_button, self.out_button, self.recovery_button):
             button.configure(state="disabled" if busy else "normal")
         self.default_button.configure(state="normal" if not busy and self.explicit_output else "disabled")
         for box in (self.from_box, self.to_box):
@@ -2834,7 +3191,7 @@ class ConverterApp:
                 detail, viewer.detail = viewer.detail, None
                 viewer.show_tiles(detail.result())
         self.advance_batch()
-        if isinstance(self.sheet, MiaProgress):
+        if isinstance(self.sheet, (MiaProgress, RecoverySheet)):
             self.sheet.tick()
         if self.closing and self.batch is None:
             self.fade_out()
@@ -2886,6 +3243,22 @@ class ConverterApp:
         updates = fotogran_updates.UpdatesDialog(self, self.install_directory, APP_VERSION)
         if release is not None:
             updates.set_selection(release.version, release)
+
+    def show_recovery(self):
+        if self.sheet or self.cover or self.batch or self.scan_job or self.closing:
+            return
+
+        def proceed(accepted):
+            if accepted and not self.closing and not self.sheet:
+                RecoverySheet(self)
+
+        self.show_message(
+            "Перед восстановлением",
+            "Не все фотографии удаётся восстановить. В процессе возможны ошибки, "
+            "а на снимке могут остаться полосы или пропуски. Иногда удаётся извлечь только миниатюру.\n\n"
+            "Оригинал останется без изменений. Если диск повреждён, работайте с копией на исправном диске.",
+            "Продолжить", proceed,
+        )
 
     def show_about(self) -> None:
         if self.sheet or self.cover:

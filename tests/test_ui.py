@@ -423,6 +423,77 @@ class InterfaceTests(unittest.TestCase):
         self.assertTrue(ImageChops.difference(pc.ImageTk.getimage(art.picture), first).getbbox(alpha_only=False))
         return art
 
+    def test_recovery_sheet_runs_separately_and_reports_failure(self):
+        self.show_app()
+        app = self.app
+        app.recovery_button.invoke()
+        warning = app.sheet
+        self.assertNotIsInstance(warning, pc.RecoverySheet)
+        message, accept, cancel = warning.winfo_children()[0].winfo_children()
+        self.assertIn("Не все фотографии", message["text"])
+        self.assertIn("ошибки", message["text"])
+        self.assertEqual(accept["text"], "Продолжить")
+        cancel.invoke()
+        self.wait_for(lambda: app.sheet is None)
+        app.recovery_button.invoke()
+        app.sheet.winfo_children()[0].winfo_children()[1].invoke()
+        self.wait_for(lambda: isinstance(app.sheet, pc.RecoverySheet))
+        sheet = app.sheet
+        self.assertTrue(sheet.start.instate(["disabled"]))
+        target = self.folder / "Копии"
+        with patch.object(pc.filedialog, "askopenfilename", return_value=str(self.source)), \
+                patch.object(pc.filedialog, "askdirectory", return_value=str(target)):
+            sheet.choose.invoke()
+            sheet.destination.invoke()
+            sheet.sample.invoke()
+            self.assertIsNone(sheet.reference)
+        sample = self.folder / "Камера.jpg"
+        with patch.object(pc.filedialog, "askopenfilename", return_value=str(sample)):
+            sheet.sample.invoke()
+        self.assertEqual(sheet.reference, sample)
+        sheet.sample.invoke()
+        self.assertIsNone(sheet.reference)
+        sheet.start.invoke()
+        sheet.dismiss()
+        self.assertFalse(sheet.closing)
+        self.check_sticker("doctor.webp")
+        self.wait_for(lambda: sheet.job is None)
+        self.assertEqual(sheet.result.parent, target)
+        self.assertTrue(sheet.result.is_file())
+        self.assertIsNotNone(sheet.picture)
+        sheet.form()
+        self.assertTrue(sheet.start.instate(["disabled"]))
+        broken = self.folder / "Пусто.jpg"
+        broken.write_bytes(bytes(1024))
+        with patch.object(pc.filedialog, "askopenfilename", return_value=str(broken)):
+            sheet.choose.invoke()
+        sheet.start.invoke()
+        self.wait_for(lambda: sheet.job is None)
+        self.assertIsNone(sheet.result)
+        sheet.copy_button.invoke()
+        copied = self.root.clipboard_get()
+        self.assertIn("Байт=1024", copied)
+        self.assertNotIn(broken.name, copied)
+        self.assertNotIn(str(self.folder), copied)
+        with patch.object(pc.filedialog, "askdirectory", return_value=""):
+            sheet.find_button.invoke()
+        self.assertIsNone(sheet.job)
+        copy = self.folder / "Пусто (1).png"
+        copy.write_bytes(self.source.read_bytes())
+        with patch.object(pc.filedialog, "askdirectory", return_value=str(self.folder)):
+            sheet.find_button.invoke()
+        self.wait_for(lambda: sheet.job is None)
+        self.assertEqual(sheet.matches[0][0], copy)
+        self.assertIsNotNone(sheet.picture)
+        self.assertIsNone(sheet.result)
+        self.assertEqual(len(list(target.iterdir())), 1)
+        names = str(sheet.partial), str(sheet.embedded)
+        sheet.dismiss()
+        self.wait_for(lambda: app.sheet is None)
+        for name in names:
+            self.assertFalse(self.root.tk.call("info", "exists", name))
+        self.assertTrue(app.start_button.instate(["!disabled"]))
+
     def test_sticker_loop_and_cleanup(self):
         self.show_app()
         app = self.app

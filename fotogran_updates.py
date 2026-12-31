@@ -209,7 +209,7 @@ def latest_release() -> Release:
 def newer_startup_release(current_version: str) -> Release | None:
     try:
         release = latest_release()
-        if version_parts(release.version) > version_parts(current_version):
+        if version_parts(release.version) > version_parts(current_version.removesuffix("Beta")):
             return release
     except ValueError:
         pass
@@ -275,7 +275,7 @@ class UpdatesDialog:
         self.app = app
         self.directory = directory
         self.version = version
-        self.current = version_parts(version)
+        self.current = version_parts(version.removesuffix("Beta"))
         self.selection: Release | Path | None = None
         self.selected_version = ""
         self.future = None

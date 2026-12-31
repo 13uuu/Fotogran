@@ -21,6 +21,8 @@ from photo_converter import APP_ID, APP_VERSION, ICON_SIZES, make_app_icon
 from fotogran_updates import version_parts
 from tools.build_sr import build_windows
 
+BASE_VERSION = APP_VERSION.removesuffix("Beta")
+UPDATE_FROM = "2.2.7"
 RELEASES = "https://github.com/13uuu/Fotogran/releases/download"
 BASE = (
     f"{RELEASES}/2.0.3/Fotogran-Setup-2.0.3-x64.exe",
@@ -89,6 +91,13 @@ def prepare_restoration(runtime: Path, windows: bool):
     for name, spec in MODELS.items():
         path = fetch(*spec, name)
         if path != assets / name:
+            # Не дублируем крупные модели во временной папке сборки.
+            if not (assets / name).exists() and runtime.parent.name == "app":
+                try:
+                    os.link(path, assets / name)
+                    continue
+                except OSError:
+                    pass
             shutil.copyfile(path, assets / name)
     header = fetch(*ORT_HEADER)
     source = ROOT / "tools/portrait.c"
@@ -144,27 +153,39 @@ def build(work: Path, sevenzip: str) -> None:
     runtime = payload / "runtime"
     (converter.parent.parent / "Fotogran.exe").rename(payload / "Fotogran.exe")
     converter.parent.rename(runtime)
-    for filename in ["photo_converter.py", "fotogran_updates.py", "print_ai.py", "portrait.py"]:
+    for filename in ["photo_converter.py", "fotogran_updates.py", "print_ai.py", "portrait.py", "photo_recovery.py"]:
         shutil.copyfile(ROOT / filename, runtime / filename)
     build_windows(runtime)
     assets = runtime / "assets"
     prepare_restoration(runtime, windows=True)
-    for name in ("print.sr", "deblur.sr", "jpeg.sr", "recover.sr", "thinking.webp", "welcome.webp"):
+    for name in ("print.sr", "deblur.sr", "jpeg.sr", "recover.sr", "thinking.webp", "welcome.webp", "doctor.webp"):
         shutil.copyfile(ROOT / "assets" / name, assets / name)
     shutil.copyfile(HERE / "start.py", runtime / "start.py")
     for image in ["modern-header.bmp", "modern-wizard.bmp"]:
         shutil.copyfile(work / "original" / "$PLUGINSDIR" / image, work / image)
     make_app_icon().save(work / "app.ico", sizes=[(n, n) for n in ICON_SIZES])
-    windows(fetch(*RCEDIT), r"app\Fotogran.exe", "--set-file-version", APP_VERSION,
-            "--set-product-version", APP_VERSION)
+    windows(fetch(*RCEDIT), r"app\Fotogran.exe", "--set-file-version", BASE_VERSION,
+            "--set-product-version", BASE_VERSION, "--set-version-string", "ProductVersion", APP_VERSION)
     write_uninstall_list(payload, work / "remove.nsh")
     shutil.copyfile(HERE / "installer.nsi", work / "installer.nsi")
     size_kb = sum(p.stat().st_size for p in payload.rglob("*") if p.is_file()) // 1024
-    windows(work / "nsis" / "makensis.exe", "/V2", "/INPUTCHARSET", "UTF8",
-            f"/DVERSION={APP_VERSION}", f"/DSIZE_KB={size_kb}", "installer.nsi")
-    name = f"Fotogran-Setup-{APP_VERSION}-x64.exe"
-    setup = work / name
-    subprocess.run([sevenzip, "t", "-bso0", setup], check=True)
+    dist = ROOT / "dist"
+    dist.mkdir(exist_ok=True)
+
+    def installer(kind):
+        options = ["/DUPDATE_ONLY", f"/DUPDATE_FROM={UPDATE_FROM}"] if kind == "Update" else []
+        windows(work / "nsis" / "makensis.exe", "/V2", "/INPUTCHARSET", "UTF8",
+                f"/DVERSION={APP_VERSION}", f"/DBASE_VERSION={BASE_VERSION}",
+                f"/DSIZE_KB={size_kb}", *options, "installer.nsi")
+        package = work / f"Fotogran-{kind}-{APP_VERSION}-x64.exe"
+        subprocess.run([sevenzip, "t", "-bso0", package], check=True)
+        return package.replace(dist / package.name)
+
+    setup = installer("Update" if APP_VERSION.endswith("Beta") or APP_VERSION == "2.2.9" else "Setup")
+    if APP_VERSION.endswith("Beta"):
+        print(setup)
+        return
+    name = setup.name
     manifest = {
         "product": APP_ID,
         "version": APP_VERSION,
@@ -172,9 +193,6 @@ def build(work: Path, sevenzip: str) -> None:
         "size": setup.stat().st_size,
         "sha256": sha256(setup),
     }
-    dist = ROOT / "dist"
-    dist.mkdir(exist_ok=True)
-    setup.replace(dist / name)
     (dist / "updates.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(dist / name, manifest["sha256"])
 
@@ -185,7 +203,7 @@ if __name__ == "__main__":
                         help="7-Zip с поддержкой NSIS amd64 (проверено на 26.06)")
     parser.add_argument("--prepare-restoration", action="store_true", help="Подготовить модели и библиотеку для запуска из исходников")
     args = parser.parse_args()
-    version_parts(APP_VERSION)
+    version_parts(BASE_VERSION)
     (ROOT / "build").mkdir(exist_ok=True)
     if args.prepare_restoration:
         prepare_restoration(ROOT / "build", windows=os.name == "nt")
